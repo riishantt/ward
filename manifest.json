@@ -53,7 +53,8 @@
     "alarms",
     "contextMenus",
     "offscreen",
-    "clipboardWrite"
+    "clipboardWrite",
+    "favicon"
   ],
   "host_permissions": [
     "https://*/*",

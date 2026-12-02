@@ -874,10 +874,81 @@ function icon(name, size = 16) {
 }
 const PALETTE = ['#2f6fec', '#e2553f', '#16a34a', '#9333ea', '#ea8a0c', '#0891b2', '#db2777', '#4b5563'];
 const hue = (s) => PALETTE[[...String(s || '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
+// Ward local patch: a login's site logo, from the browser's own favicon cache (the `favicon` permission and
+// chrome-extension://<id>/_favicon/), so nothing leaves the browser. Only sites visited in this browser have one; for
+// any other the browser answers with its default globe, which is recognised by its bytes and leaves the letter.
+// Popup only: the in-page menu would need _favicon web-accessible, which lets any page probe the browsing history.
+const favicons = new Map(); // `${size} ${pageUrl}` -> Promise<{ src: object URL, tone } | null>, for this popup's lifetime
+const faviconDefaults = new Map(); // size -> Promise<the default globe's bytes | null>
+const faviconBlob = async (pageUrl, size) => {
+  const r = await fetch(chrome.runtime.getURL(`/_favicon/?pageUrl=${encodeURIComponent(pageUrl)}&size=${size}`));
+  if (!r.ok) return null;
+  const blob = await r.blob();
+  return { blob, bytes: new Uint8Array(await blob.arrayBuffer()) };
+};
+const sameBytes = (a, b) => a.length === b.length && a.every((x, n) => x === b[n]);
+// How bright the logo's drawn pixels are: 'light' (GitHub's white octocat), 'dark' (Wikipedia's black W) or 'mid'.
+// popup.css gives a light logo a dark tile in the light theme and a dark logo a white tile in the dark theme.
+async function faviconTone(blob) {
+  const bmp = await createImageBitmap(blob), c = new OffscreenCanvas(16, 16).getContext('2d');
+  c.drawImage(bmp, 0, 0, 16, 16);
+  const px = c.getImageData(0, 0, 16, 16).data;
+  let sum = 0, n = 0;
+  for (let k = 0; k < px.length; k += 4) {
+    if (px[k + 3] < 128) continue;
+    sum += (0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2]) / 255;
+    n++;
+  }
+  const lum = n ? sum / n : 0.5;
+  if (n > 0.85 * 256) return 'mid'; // a solid square icon (Wikipedia's W on white) brings its own background
+  return lum > 0.7 ? 'light' : lum < 0.3 ? 'dark' : 'mid';
+}
+// The browser looks a page's icon up by its host, so a login saved on accounts.example.com that was never visited
+// there tries example.com and www.example.com next.
+function favicon(pageUrl, size) {
+  const key = `${size} ${pageUrl}`;
+  if (!favicons.has(key)) {
+    if (!faviconDefaults.has(size)) faviconDefaults.set(size, faviconBlob('https://ward-no-icon.invalid/', size).then((d) => d?.bytes || null, () => null));
+    const site = bw.baseDomain(new URL(pageUrl).hostname);
+    const tries = [...new Set([pageUrl, `https://${site}/`, `https://www.${site}/`])];
+    favicons.set(key, (async () => {
+      const globe = await faviconDefaults.get(size);
+      if (!globe) return null;
+      for (const u of tries) {
+        const icon = await faviconBlob(u, size).catch(() => null);
+        if (icon && !sameBytes(icon.bytes, globe)) return { src: URL.createObjectURL(icon.blob), tone: await faviconTone(icon.blob).catch(() => 'mid') };
+      }
+      return null;
+    })().catch(() => null));
+  }
+  return favicons.get(key);
+}
+// The first http(s) URL saved with a login (a schemeless one as https), or null.
+const siteUrl = (i) => {
+  for (const u of i.uris || []) {
+    try {
+      const url = new URL(/^[a-z][\w+.-]*:\/\//i.test(u) ? u : `https://${u}`);
+      if ((url.protocol === 'https:' || url.protocol === 'http:') && url.hostname) return url.href;
+    } catch {}
+  }
+  return null;
+};
+
 // big: the detail pane's 40px avatar (.av.big), its icon at that size
 function avatar(i, big) {
   const t = typeOf(i), className = big ? 'av big' : 'av';
-  if (t === 1) return h('span', { className, style: `background:${hue(i.name)}` }, (i.name || '?').trim()[0]?.toUpperCase() || '?');
+  if (t === 1) {
+    const el = h('span', { className, style: `background:${hue(i.name)}` }, (i.name || '?').trim()[0]?.toUpperCase() || '?');
+    const site = siteUrl(i);
+    if (site) favicon(site, big ? 64 : 32).then((logo) => {
+      if (!logo) return;
+      el.removeAttribute('style');
+      el.classList.add('fav');
+      el.dataset.tone = logo.tone;
+      el.replaceChildren(h('img', { src: logo.src, alt: '' }));
+    });
+    return el;
+  }
   return h('span', { className, style: `background:${t === 3 ? '#374151' : t === 4 ? '#0891b2' : '#6b7280'}` }, icon(t === 3 ? 'card' : t === 4 ? 'person' : 'note', big ? 22 : 16));
 }
 
