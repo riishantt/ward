@@ -3,7 +3,9 @@ import { fillTab, fillFormTab, formFrameAllowed } from './autofill.js';
 import * as touch from './touch.js';
 import * as gen from './gen.js';
 import { storeSync } from './sync.js';
-import { withStateLock, mutateAccounts, AUTO_LOCK_CHOICES, autoLockMinutes } from './coord.js';
+import { withStateLock, mutateAccounts, AUTO_LOCK_CHOICES, autoLockMinutes, clearSession } from './coord.js';
+import { logo, loginUrl } from './favicon.js'; // Ward local patch: site logos
+import * as pin from './pin.js'; // Ward local patch: PIN unlock
 
 const app = document.getElementById('app');
 const local = chrome.storage.local, session = chrome.storage.session; // session = memory only, gone when the browser quits
@@ -162,10 +164,11 @@ async function run(btn, err, fn, busy) {
 async function start() {
   let s;
   [st, s, [tab]] = await Promise.all([
-    local.get(['accounts', 'used', 'deviceId', 'neverLock', 'autoLock', 'touchUnlock', 'passwordAt', 'offerLogins', 'offerForms', 'passkeyMenu', 'defaultMatch', 'neverSave',
+    local.get(['accounts', 'used', 'deviceId', 'neverLock', 'autoLock', 'touchUnlock', 'pinUnlock', 'passwordAt', 'offerLogins', 'offerForms', 'passkeyMenu', 'defaultMatch', 'neverSave',
       'menuLogins', 'menuForms', 'blockedSites', 'badgeCount', 'contextMenu', 'copyTotp', 'clearClipboard', 'pasteNext', 'cardApps', 'generator', 'server', 'email', 'kdf', 'protectedKey', 'tokens', 'persistKey']),
     session.get(null), chrome.tabs.query({ active: true, currentWindow: true })]);
   bw.setDefaultMatch(st.defaultMatch);
+  pinSession = s[pin.SESSION_KEY] && typeof s[pin.SESSION_KEY] === 'object' ? s[pin.SESSION_KEY] : null;
   if (mode === 'pk') {
     if (!(pk = s[`pk:${modeKey}`])) return window.close();
     if (!['create', 'get'].includes(pk.kind) || typeof pk.id !== 'string' || !Number.isInteger(pk.tabId)
@@ -467,6 +470,7 @@ async function attempt(p, code, remember) {
   await syncAccount(a);
   merge();
   vaultView();
+  pinRewrapQuietly(); // Ward local patch: a vault logged in again gets its PIN back
 }
 
 const validTwoStep = (p) => p && typeof p.server === 'string' && typeof p.email === 'string' && typeof p.hash === 'string'
@@ -524,17 +528,53 @@ function twoStepView(p) {
   }
 }
 
+// --- PIN unlock (Ward local patch; pin.js has the crypto and what is stored where) ---------------------------------
+let pinSession = null; // session `pinWrapped`, read at start
+// The wrapped keys in use: on disk with "keep the PIN after a browser restart", else the session's.
+const pinWraps = () => (st.pinUnlock?.persistent ? st.pinUnlock.wrapped : pinSession) || {};
+const pinUsable = (todo) => !!st.pinUnlock && (st.pinUnlock.fails || 0) < pin.TRIES && todo.some((a) => pinWraps()[a.id]);
+// Saves the wrapped keys where the setting says, and a patch of the record (fails, persistent ...).
+async function pinStore(wraps, patch = {}) {
+  const rec = { ...st.pinUnlock, ...patch };
+  if (rec.persistent) {
+    rec.wrapped = wraps;
+    await session.remove(pin.SESSION_KEY);
+    pinSession = null;
+  } else {
+    delete rec.wrapped;
+    await session.set({ [pin.SESSION_KEY]: wraps });
+    pinSession = wraps;
+  }
+  await local.set({ pinUnlock: (st.pinUnlock = rec) });
+}
+// After a master-password unlock: wrap the open vaults' keys with the PIN again where they aren't (a browser restart,
+// or the wrong-PIN limit, dropped them) and reset the wrong-PIN count. Runs after the vault shows: it costs a KDF run.
+async function pinRewrap() {
+  const p = st.pinUnlock;
+  if (!p?.enc) return;
+  const wraps = { ...pinWraps() };
+  let changed = (p.fails || 0) > 0;
+  for (const a of unlocked()) {
+    if (!p.enc[a.id] || wraps[a.id]) continue;
+    wraps[a.id] = await pin.wrap(await pin.open(p.enc[a.id], keys[a.id]), a, keys[a.id]);
+    changed = true;
+  }
+  if (changed) await pinStore(wraps, { fails: 0 });
+}
+const pinRewrapQuietly = () => pinRewrap().catch((e) => console.warn('Ward PIN', e?.message));
+
 // The unlock screen (SYSTEM.md "Gate"): who is locked, then the way in. With Touch ID set up it is the primary action and
 // the master password the secondary route, under "or use master password". Enter submits the password, which opens every
 // locked vault it fits (one password can open several). A wrong password keeps the field, marks it and selects it.
-function unlockView() {
+function unlockView(message) { // message: shown under the master password (Ward local patch); click handlers pass an event
   if (mode === 'save') return closeSave();
   const todo = locked();
   const touchIds = Object.keys(st.touchUnlock?.wrapped || {});
   const touchOn = todo.some((a) => touchIds.includes(a.id));
+  const pinOn = pinUsable(todo); // Ward local patch: PIN unlock
   const pw = h('input', { type: 'password', required: true });
-  const btn = h('button', { className: touchOn ? 'block' : 'primary block' }, 'Unlock');
-  const err = h('p', { className: 'err' });
+  const btn = h('button', { className: touchOn || pinOn ? 'block' : 'primary block' }, 'Unlock');
+  const err = h('p', { className: 'err' }, typeof message === 'string' ? message : '');
   const form = h('form', {
     onsubmit: (e) => {
       e.preventDefault();
@@ -547,6 +587,7 @@ function unlockView() {
         vaultView();
         if (problems) status(problems);
         refreshStale();
+        pinRewrapQuietly();
       }, 'Unlocking…').then(() => {
         if (!err.textContent) return;
         pw.setAttribute('aria-invalid', 'true');
@@ -556,13 +597,50 @@ function unlockView() {
     oninput: () => pw.removeAttribute('aria-invalid'),
   }, field('Master password', pw), err, btn);
   const touchBtn = touchOn && h('button', { className: 'primary block', title: 'Opens a small window for the Touch ID prompt', onclick: () => openTouch('unlock') }, 'Unlock with Touch ID');
+  // Ward local patch: the PIN form, under Touch ID and above the master password
+  const code = h('input', { type: 'password', required: true, autocomplete: 'off', minLength: pin.MIN_LENGTH });
+  const pinBtn = h('button', { className: touchOn ? 'block' : 'primary block' }, 'Unlock with PIN');
+  const pinErr = h('p', { className: 'err' });
+  const pinForm = pinOn && h('form', {
+    onsubmit: (e) => {
+      e.preventDefault();
+      run(pinBtn, pinErr, async () => {
+        const wraps = pinWraps();
+        const opened = await Promise.all(todo.filter((a) => wraps[a.id]).map((a) =>
+          pin.unwrap(code.value, a, wraps[a.id]).then((k) => setKey(a, k)).then(() => true, (e) => e)));
+        if (!opened.includes(true)) {
+          const fails = (st.pinUnlock.fails || 0) + 1;
+          if (fails >= pin.TRIES) {
+            await pinStore({}, { fails }); // the wrapped keys go; the next master-password unlock makes them again
+            return unlockView(`${pin.TRIES} wrong PINs: use the master password. The PIN works again after that.`);
+          }
+          await pinStore(wraps, { fails });
+          const wrong = opened.every((x) => x?.message === 'Wrong PIN');
+          throw new Error(wrong ? `Wrong PIN. ${pin.TRIES - fails} ${pin.TRIES - fails === 1 ? 'try' : 'tries'} left before the master password is needed.`
+            : [...new Set(opened.map((x) => x?.message || String(x)))].join('\n'));
+        }
+        if (st.pinUnlock.fails) await pinStore(wraps, { fails: 0 });
+        const problems = await loadVaults();
+        vaultView();
+        if (problems) status(problems);
+        refreshStale();
+      }, 'Unlocking…').then(() => {
+        if (!pinErr.textContent) return;
+        code.setAttribute('aria-invalid', 'true');
+        code.select();
+      });
+    },
+    oninput: () => code.removeAttribute('aria-invalid'),
+  }, field('PIN', code), pinErr, pinBtn);
   render(gate('Ward is locked', 'Unlock to fill your logins.',
     todo.length > 1 && h('h2', {}, 'Locked vaults · one password for all'),
     todo.map((a) => whoRow(vaultAvatar(a), a.label, a.email)),
-    touchBtn, touchBtn && h('p', { className: 'or' }, 'or use master password'),
+    touchBtn, touchBtn && pinForm && h('p', { className: 'or' }, 'or use your PIN'),
+    pinForm,
+    (touchBtn || pinForm) && h('p', { className: 'or' }, 'or use master password'),
     form,
     h('footer', {}, h('button', { className: 'link', onclick: accountsView }, 'Vaults'), unlocked().length > 0 && h('button', { className: 'link', onclick: vaultView }, 'Skip'))));
-  focusOnOpen(pw);
+  focusOnOpen(pinForm && !touchBtn ? code : pw);
 }
 
 function accountsView() {
@@ -627,6 +705,12 @@ async function removeAccount(a) {
       if (Object.keys(wrapped).length) await local.set({ touchUnlock: (st.touchUnlock = { ...touchUnlock, wrapped }) });
       else await local.remove('touchUnlock'), (st.touchUnlock = undefined);
     }
+    // Ward local patch: the vault's PIN data goes with it
+    if (st.pinUnlock?.enc?.[a.id]) {
+      const { [a.id]: _e, ...enc } = st.pinUnlock.enc, { [a.id]: _w, ...wraps } = pinWraps();
+      if (Object.keys(enc).length) await pinStore(wraps, { enc });
+      else await local.remove('pinUnlock'), await session.remove(pin.SESSION_KEY), (st.pinUnlock = undefined), (pinSession = null);
+    }
     const { used = {} } = await local.get('used');
     await local.set({ used: Object.fromEntries(Object.entries(used || {}).filter(([k]) => !k.startsWith(`${a.id}:`))) });
   });
@@ -648,7 +732,7 @@ async function lockAll() {
     const next = latest.map((a) => { const copy = { ...a }; delete copy.persistKey; return copy; });
     await local.set({ accounts: next }); // first, so background cannot reopen a persisted key in between
     adoptAccounts(next);
-    await session.clear();
+    await clearSession(session); // Ward local patch: keeps PIN unlock's wrapped keys
   });
   unlockView();
 }
@@ -874,78 +958,23 @@ function icon(name, size = 16) {
 }
 const PALETTE = ['#2f6fec', '#e2553f', '#16a34a', '#9333ea', '#ea8a0c', '#0891b2', '#db2777', '#4b5563'];
 const hue = (s) => PALETTE[[...String(s || '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
-// Ward local patch: a login's site logo, from the browser's own favicon cache (the `favicon` permission and
-// chrome-extension://<id>/_favicon/), so nothing leaves the browser. Only sites visited in this browser have one; for
-// any other the browser answers with its default globe, which is recognised by its bytes and leaves the letter.
-// Popup only: the in-page menu would need _favicon web-accessible, which lets any page probe the browsing history.
-const favicons = new Map(); // `${size} ${pageUrl}` -> Promise<{ src: object URL, tone } | null>, for this popup's lifetime
-const faviconDefaults = new Map(); // size -> Promise<the default globe's bytes | null>
-const faviconBlob = async (pageUrl, size) => {
-  const r = await fetch(chrome.runtime.getURL(`/_favicon/?pageUrl=${encodeURIComponent(pageUrl)}&size=${size}`));
-  if (!r.ok) return null;
-  const blob = await r.blob();
-  return { blob, bytes: new Uint8Array(await blob.arrayBuffer()) };
-};
-const sameBytes = (a, b) => a.length === b.length && a.every((x, n) => x === b[n]);
-// How bright the logo's drawn pixels are: 'light' (GitHub's white octocat), 'dark' (Wikipedia's black W) or 'mid'.
-// popup.css gives a light logo a dark tile in the light theme and a dark logo a white tile in the dark theme.
-async function faviconTone(blob) {
-  const bmp = await createImageBitmap(blob), c = new OffscreenCanvas(16, 16).getContext('2d');
-  c.drawImage(bmp, 0, 0, 16, 16);
-  const px = c.getImageData(0, 0, 16, 16).data;
-  let sum = 0, n = 0;
-  for (let k = 0; k < px.length; k += 4) {
-    if (px[k + 3] < 128) continue;
-    sum += (0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2]) / 255;
-    n++;
-  }
-  const lum = n ? sum / n : 0.5;
-  if (n > 0.85 * 256) return 'mid'; // a solid square icon (Wikipedia's W on white) brings its own background
-  return lum > 0.7 ? 'light' : lum < 0.3 ? 'dark' : 'mid';
-}
-// The browser looks a page's icon up by its host, so a login saved on accounts.example.com that was never visited
-// there tries example.com and www.example.com next.
-function favicon(pageUrl, size) {
-  const key = `${size} ${pageUrl}`;
-  if (!favicons.has(key)) {
-    if (!faviconDefaults.has(size)) faviconDefaults.set(size, faviconBlob('https://ward-no-icon.invalid/', size).then((d) => d?.bytes || null, () => null));
-    const site = bw.baseDomain(new URL(pageUrl).hostname);
-    const tries = [...new Set([pageUrl, `https://${site}/`, `https://www.${site}/`])];
-    favicons.set(key, (async () => {
-      const globe = await faviconDefaults.get(size);
-      if (!globe) return null;
-      for (const u of tries) {
-        const icon = await faviconBlob(u, size).catch(() => null);
-        if (icon && !sameBytes(icon.bytes, globe)) return { src: URL.createObjectURL(icon.blob), tone: await faviconTone(icon.blob).catch(() => 'mid') };
-      }
-      return null;
-    })().catch(() => null));
-  }
-  return favicons.get(key);
-}
-// The first http(s) URL saved with a login (a schemeless one as https), or null.
-const siteUrl = (i) => {
-  for (const u of i.uris || []) {
-    try {
-      const url = new URL(/^[a-z][\w+.-]*:\/\//i.test(u) ? u : `https://${u}`);
-      if ((url.protocol === 'https:' || url.protocol === 'http:') && url.hostname) return url.href;
-    } catch {}
-  }
-  return null;
-};
+// Ward local patch: a login's site logo from the browser's favicon cache (favicon.js), on a tile popup.css colours
+// by the logo's tone. One object URL per logo for this popup's lifetime.
+const logoSrc = new WeakMap();
 
 // big: the detail pane's 40px avatar (.av.big), its icon at that size
 function avatar(i, big) {
   const t = typeOf(i), className = big ? 'av big' : 'av';
   if (t === 1) {
     const el = h('span', { className, style: `background:${hue(i.name)}` }, (i.name || '?').trim()[0]?.toUpperCase() || '?');
-    const site = siteUrl(i);
-    if (site) favicon(site, big ? 64 : 32).then((logo) => {
-      if (!logo) return;
+    const site = loginUrl(i);
+    if (site) logo(site, big ? 64 : 32).then((l) => {
+      if (!l) return;
+      if (!logoSrc.has(l)) logoSrc.set(l, URL.createObjectURL(l.blob));
       el.removeAttribute('style');
       el.classList.add('fav');
-      el.dataset.tone = logo.tone;
-      el.replaceChildren(h('img', { src: logo.src, alt: '' }));
+      el.dataset.tone = l.tone;
+      el.replaceChildren(h('img', { src: logoSrc.get(l), alt: '' }));
     });
     return el;
   }
@@ -1343,7 +1372,9 @@ function settingsView() {
     h('h2', {}, 'Locking'),
     h('label', { className: 'check', title: 'Keeps the vault keys on this computer so the vaults stay open after a browser restart. Anyone with access to this browser profile can then open them.' }, neverLock, 'Never lock'),
     autoLock,
-    h('button', { title: 'Touch ID unlock (experimental)', onclick: touchSettingsView }, 'Touch ID…'),
+    h('div', { className: 'inline' },
+      h('button', { title: 'Touch ID unlock (experimental)', onclick: touchSettingsView }, 'Touch ID…'),
+      h('button', { title: 'Unlock with a PIN instead of the master password', onclick: () => pinSettingsView() }, 'PIN…')),
     h('h2', {}, 'Matching'), defaultMatch,
     h('p', { className: 'muted' }, 'For URLs without their own match detection. Set one login\'s URLs in its edit form.'),
     h('h2', {}, 'Appearance'), theme,
@@ -1921,6 +1952,60 @@ async function keyFits(a, key) {
   const probe = typeof profile?.privateKey === 'string' ? profile.privateKey : index;
   if (!probe) return true;
   try { await bw.decrypt(probe, key); return true; } catch { return false; }
+}
+
+// Ward local patch: Settings > PIN. Setting it covers the vaults that are open now; "ask for the master password after
+// a browser restart" (on by default, as in Bitwarden) keeps the wrapped keys in memory only.
+function pinSettingsView(message = '') {
+  const p = st.pinUnlock;
+  const covered = Object.keys(p?.enc || {}).map((id) => acct(id)?.label).filter(Boolean);
+  const done = h('p', { className: 'muted' }, message);
+  const err = h('p', { className: 'err' });
+  const code = h('input', { type: 'password', autocomplete: 'off', required: true, minLength: pin.MIN_LENGTH, placeholder: `At least ${pin.MIN_LENGTH} characters` });
+  const again = h('input', { type: 'password', autocomplete: 'off', required: true });
+  const restart = h('input', {
+    type: 'checkbox', checked: !p?.persistent,
+    onchange: async () => { if (st.pinUnlock) await pinStore(pinWraps(), { persistent: !restart.checked }); }, // moves the wrapped keys
+  });
+  const setBtn = h('button', { className: 'primary', disabled: !unlocked().length }, p ? 'Change PIN' : 'Set PIN');
+  const form = h('form', {
+    onsubmit: (e) => {
+      e.preventDefault();
+      run(setBtn, err, async () => {
+        if (code.value.length < pin.MIN_LENGTH) throw new Error(`Use at least ${pin.MIN_LENGTH} characters.`);
+        if (code.value !== again.value) throw new Error('The two PINs differ.');
+        const enc = {}, wraps = {};
+        for (const a of unlocked()) {
+          enc[a.id] = await pin.seal(code.value, keys[a.id]);
+          wraps[a.id] = await pin.wrap(code.value, a, keys[a.id]);
+        }
+        st.pinUnlock = { v: 1, persistent: !restart.checked, fails: 0, enc };
+        await pinStore(wraps);
+        pinSettingsView(p ? 'PIN changed.' : 'PIN unlock is on.');
+      }, 'Setting the PIN…');
+    },
+  }, field(p ? 'New PIN' : 'PIN', code), field('PIN again', again), err, h('div', { className: 'inline' }, setBtn));
+  const off = h('button', {
+    className: 'danger',
+    onclick: async () => {
+      if (off.textContent !== 'Sure?') return (off.textContent = 'Sure?');
+      await local.remove('pinUnlock');
+      await session.remove(pin.SESSION_KEY);
+      st.pinUnlock = undefined;
+      pinSession = null;
+      pinSettingsView('PIN unlock is off.');
+    },
+  }, 'Turn off');
+  render(title('PIN'),
+    h('p', { className: 'muted' }, p
+      ? `On for ${covered.join(', ') || 'no vaults'}. ${pin.TRIES} wrong PINs in a row and the master password is needed.`
+      : `Unlock with a PIN instead of the master password. It covers the vaults that are open now. ${pin.TRIES} wrong PINs in a row and the master password is needed.`),
+    done,
+    !unlocked().length && h('p', { className: 'err' }, 'Unlock a vault first.'),
+    form,
+    h('label', { className: 'check', title: 'On: the PIN works until the browser quits, and the master password is needed once after it restarts. Off: the PIN keeps working after a restart, but its data is then on this computer, where a short PIN can be guessed by anyone who copies the browser profile.' },
+      restart, 'Ask for the master password after the browser restarts'),
+    h('div', { className: 'inline' }, p && off, h('button', { onclick: settingsView }, 'Back')));
 }
 
 function touchSettingsView() {

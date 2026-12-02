@@ -46,6 +46,14 @@ export function lockEverything(local, session) {
     const { accounts } = await local.get('accounts');
     if (Array.isArray(accounts) && accounts.some((a) => a && a.persistKey))
       await local.set({ accounts: accounts.map((a) => { if (!a || typeof a !== 'object') return a; const c = { ...a }; delete c.persistKey; return c; }) });
-    await session.clear();
+    await clearSession(session);
   });
+}
+
+// Ward local patch: a lock clears session storage except PIN unlock's wrapped keys (pin.js), as Bitwarden keeps its PIN
+// across locks. They open nothing without the PIN, and a browser restart still drops them.
+export async function clearSession(session) {
+  const { pinWrapped } = await session.get('pinWrapped');
+  await session.clear();
+  if (pinWrapped) await session.set({ pinWrapped });
 }

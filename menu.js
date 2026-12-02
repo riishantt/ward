@@ -33,6 +33,21 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     return !styleHides(own) && root.opacity === '1' && root.filter === 'none' && document.elementFromPoint(e.clientX, e.clientY) === menu ? 'ok' : 'no';
   };
   const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+  // Ward local patch: a row's site logo, PNG bytes from background.js drawn on a canvas in the closed root, so no image
+  // URL is loaded in the page (its CSP can't block it, and it never reaches the browser's favicon cache).
+  const drawLogo = async (av, png, tone) => {
+    if (typeof png !== 'string' || png.length > 100000 || !['light', 'dark', 'mid'].includes(tone)) return;
+    try {
+      const bmp = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (ch) => ch.charCodeAt(0))], { type: 'image/png' }));
+      const c = document.createElement('canvas');
+      c.width = c.height = 36;
+      c.getContext('2d').drawImage(bmp, 0, 0, 36, 36);
+      av.style.background = '';
+      av.classList.add('fav');
+      av.dataset.tone = tone;
+      av.replaceChildren(c);
+    } catch {}
+  };
   const ICON = { lock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3', card: 'M3 6h18v12H3zM3 10h18M7 15h3', // popup.js ICONS
     person: 'M12 5a3 3 0 1 0 0 6a3 3 0 0 0 0-6M6 19a6 6 0 0 1 12 0' };
   const PALETTE = ['#2f6fec', '#e2553f', '#16a34a', '#9333ea', '#ea8a0c', '#0891b2', '#db2777', '#4b5563']; // popup.js
@@ -72,6 +87,12 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
       button { all: unset; display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; padding: 6px; border-radius: 8px; cursor: pointer; }
       button:hover { background: var(--raised); }
       .av { width: 28px; height: 28px; border-radius: 7px; flex: none; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; }
+      .av.fav { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
+      .av.fav canvas { width: 18px; height: 18px; }
+      .av.fav[data-tone="dark"] { background: #fff; box-shadow: none; }
+      @media (prefers-color-scheme: light) {
+        .av.fav[data-tone="dark"] { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
+        .av.fav[data-tone="light"] { background: #1f2329; box-shadow: none; } }
       .info { flex: 1; min-width: 0; }
       b, small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       b { font-weight: 600; } small { color: var(--muted); font-size: 11.5px; }
@@ -114,7 +135,9 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     for (const l of logins.filter((x) => !x.device && !x.locked && !x.form)) {
       const sub = [l.pk && 'Passkey', l.username || '(no username)', l.vault].filter(Boolean).join(' · ');
       // a passkey row answers the page's passkey autofill request (background.js signs); the others fill
-      pick(row((l.name || '?').trim()[0]?.toUpperCase() || '?', hue(l.name), l.name || '(no name)', sub), l.pk ? { wardPasskey: l.k } : null, l.k);
+      const b = row((l.name || '?').trim()[0]?.toUpperCase() || '?', hue(l.name), l.name || '(no name)', sub);
+      if (l.logo) drawLogo(b.firstChild, l.logo, l.tone); // Ward local patch
+      pick(b, l.pk ? { wardPasskey: l.k } : null, l.k);
     }
     if (logins.some((l) => l.device)) { // Ward holds the page's passkey autofill request
       const b = box.appendChild(el('button', 'Use device or security key'));

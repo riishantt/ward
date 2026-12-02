@@ -7,6 +7,7 @@ import { fillTab, fillFormTab, formFrameAllowed, PAYMENT_PATTERNS } from './auto
 import { withStateLock, lockEverything, shouldAutoLock, autoLockMinutes } from './coord.js';
 import { syncOpenVault, liveHub, freshTokens, SYNC_EVERY_MIN } from './sync.js';
 import { securityKeyPrompt } from './twostep.js';
+import { logo, loginUrl } from './favicon.js'; // Ward local patch: site logos in the menu under login fields
 
 const local = chrome.storage.local, session = chrome.storage.session, td = new TextDecoder();
 const http = (url) => /^https?:\/\//i.test(url || '');
@@ -680,6 +681,15 @@ async function menu(sender, pk, site) {
   // Ward: nothing to fill because a vault is locked (or none is set up): one row that opens Ward instead
   if (!out.length && v.open < v.accounts.length) out.push({ k: 'locked', locked: true });
   if (!v.accounts.length) out.push({ k: 'locked', locked: true, signin: true });
+  // Ward local patch: each login row's site logo from the browser's favicon cache (favicon.js), as PNG bytes that
+  // menu.js draws itself: the page never gets _favicon (which would let it probe the browsing history)
+  await Promise.all(out.map(async (r) => {
+    if (r.device || r.locked) return;
+    const [a, id] = r.k.split(':');
+    const u = loginUrl(v.items.find((i) => i.a === a && i.id === id));
+    const l = u && await logo(u, 32);
+    if (l) Object.assign(r, { logo: bw.b64(l.bytes), tone: l.tone });
+  }));
   return out;
 }
 
