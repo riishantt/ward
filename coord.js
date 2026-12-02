@@ -39,9 +39,9 @@ export const autoLockMinutes = (v) => (AUTO_LOCK_CHOICES.includes(v) ? v : AUTO_
 export const shouldAutoLock = (state, { neverLock, autoLock } = {}) =>
   !neverLock && autoLockMinutes(autoLock) > 0 && (state === 'locked' || state === 'idle');
 
-// Keys in chrome.storage.session that survive locking vaults (session PIN unlock and its failed-attempt counter).
-// Removed on sign-out, removing all accounts, turning PIN off, or after 5 wrong PIN attempts.
-export const LOCK_KEEP_SESSION = new Set(['pinUnlock', 'pinFails']);
+// Keys in chrome.storage.session that survive locking vaults. Ward local patch: PIN unlock's wrapped keys (pin.js), as
+// Bitwarden keeps its PIN across locks. They open nothing without the PIN, and a browser restart still drops them.
+export const LOCK_KEEP_SESSION = new Set(['pinWrapped']);
 
 // Clears every vault key, cached list, draft, save offer and hand-off from session storage while keeping session PIN.
 export async function clearSessionForLock(session) {
