@@ -681,6 +681,7 @@ function unlockView(message) { // message: shown under the master password (Ward
     session.remove('unlockTab');
     const problems = await loadVaults();
     if (!problems && await backToPage()) return;
+    if (mode === 'touch') return toToolbar(); // Ward local patch: an unlock in the Touch ID window opens the toolbar popup
     await loadEquiv();
     await asked;
     vaultView();
@@ -697,7 +698,8 @@ function unlockView(message) { // message: shown under the master password (Ward
         const opened = await Promise.all(todo.map((a) =>
           bw.unlock(pw.value, a.email, a.kdf, a.protectedKey).then((k) => setKey(a, k)).then(() => true, (e) => e)));
         if (!opened.includes(true)) throw new Error([...new Set(opened.map((e) => e?.message || String(e)))].join('\n'));
-        await local.set({ passwordAt: (st.passwordAt = Date.now()) }); // Touch ID and local PIN's every-14-days password check
+        await local.set({ passwordAt: (st.passwordAt = Date.now()) }); // Touch ID's every-14-days password check
+        if (mode === 'touch' || unlockFor) await pinRewrapQuietly(); // Ward local patch: before entered() closes this window
         await entered();
         pinRewrapQuietly();
       }, 'Unlocking…').then(() => {
@@ -2193,6 +2195,15 @@ const openTouch = async (kind) => {
   }
   return openWindow(`touch=${kind}`, 420, 330);
 };
+// After an unlock in the Touch ID window: the vault opens in the toolbar popup, and the window goes. (Ward local patch
+// uses it for PIN/password unlocks there too, via unlockView's entered().) No popup: the list opens in this window.
+async function toToolbar() {
+  await session.remove('unlockTab');
+  const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  if (Number.isInteger(w?.id) && (await chrome.runtime.sendMessage({ wardReopenPopup: w.id }).catch(() => null))?.opened) return window.close();
+  location.hash = 'touch=password'; // open now: the list
+  location.reload();
+}
 
 // Unlocked for a page: the window closes and the page's field shows its logins (background.js returnToPage). False when
 // there is nothing to go back to: then Ward stays, with the list.
@@ -2370,7 +2381,8 @@ async function touchView(kind) {
   const retry = h('button', { className: 'primary', hidden: true, onclick: () => go() }, 'Try again');
   // touch=password, not no hash: with no hash this window would ask for Touch ID again as it opens
   // Unlock offers it from the first render, so the system prompt can be skipped; enroll never does.
-  const usePassword = h('button', { hidden: kind !== 'unlock', onclick: () => (location.hash = 'touch=password', location.reload()) }, 'Use password');
+  const toPassword = () => (location.hash = 'touch=password', location.reload());
+  const usePassword = h('button', { hidden: kind !== 'unlock', onclick: toPassword }, 'Use password');
   render(title(kind === 'enroll' ? 'Set up Touch ID' : 'Unlock with Touch ID'), log, err,
     h('div', { className: 'inline' }, retry, usePassword, copy, h('button', { className: 'link end', onclick: () => window.close() }, 'Close')));
   const go = async () => {
@@ -2389,13 +2401,13 @@ async function touchView(kind) {
         return;
       }
       say(`unlocked ${await touchKeys(say)} vault(s)`);
-      await session.remove('unlockTab');
       if (await backToPage()) return;
-      const w = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-      if (Number.isInteger(w?.id) && (await chrome.runtime.sendMessage({ wardReopenPopup: w.id }).catch(() => null))?.opened) return window.close();
-      location.hash = 'touch=password'; // open now: the list
-      location.reload();
+      await toToolbar();
     } catch (e) {
+      // Ward local patch: cancelling the fingerprint prompt (or the 14-day password check) goes straight to the PIN and
+      // master password gate in this window; an unlock there opens the toolbar popup (entered() in unlockView).
+      if (kind === 'unlock' && e?.needPassword) return unlockView(e.message);
+      if (kind === 'unlock' && e?.name === 'NotAllowedError') return toPassword();
       // Closing the system sheet (or letting it time out) rejects with NotAllowedError too: a choice, not a fault.
       const cancelled = e?.name === 'NotAllowedError';
       if (cancelled) {

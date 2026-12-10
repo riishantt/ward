@@ -56,7 +56,9 @@ copies drift ("design tokens in step").
   shield on an accent tile), the title, one muted `.lede` line, then the parts. Who is signing in is a `.who` row
   (avatar, name, detail line; panel background, 10px radius); several locked vaults are one `.who` each under an `h2`.
   The way in is one `.block` button, and it is the only accent button in the view. With Touch ID, Touch ID is that
-  button and the password form sits below an `.or` divider ("or use master password"), its Unlock is plain. The way
+  button and the password form sits below an `.or` divider ("or use master password"), its Unlock is plain. When Touch
+  ID can open a locked vault, a locked toolbar popup skips the gate and opens the Touch ID window, whose prompt starts at
+  once; cancelling it shows this gate in that window, and an unlock there opens the vault in the toolbar popup. The way
   out is a `footer` of `.link`s (Vaults, Skip, Cancel, Send the code again), centred. In a window wider than 400px the
   gate is centred in the window, vertically too (`popup.css`, `main.has-gate`, set by `render()`). In the Touch ID window
   a cancelled system prompt (`NotAllowedError`) is a choice, not a fault: its line reads "Cancelled" in `.muted`, with
@@ -155,6 +157,9 @@ copies drift ("design tokens in step").
   with no vault), which opens Ward.
   Where the page places the cursor in a login field by itself, the menu is only a hint (`.link.hint`, no "Ward" head):
   "Fill with Ward", or "Ward is locked". It names no login and has no highlight; a genuine click on it opens the list.
+  Every menu ends with a `.foot`: a `--line` rule, then `.link`s side by side that switch the menu off from where it
+  annoys. "Hide on this site" adds the tab's site to Blocked sites; under a card or address field "Hide for cards and
+  addresses" turns that menu off everywhere. Both act on a genuine click and are undone in Settings.
 - The passkey pill (`pill.js`) is Ward's first answer when a site asks for a passkey (a modal sign-in, e.g. after its
   "Use passkey" button) and an open vault holds one for it. A bar centred at the top of the page, 12px down: the mark
   (the shield on an accent circle), the passkey's login (name over username, the vault after it with several), one

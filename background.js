@@ -798,6 +798,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     : m?.wardPeekMatches === true && fromExt() ? peekMatches(m.url)
     : m?.wardPeekFill === true && fromExt() ? peekFill(m.k, m.url)
     : typeof m?.bwliteFillKey === 'string' && m.bwliteFillKey.length < 200 && sender.tab && http(sender.url) ? fillFromMenu(m.bwliteFillKey, sender, m.site)
+    : (m?.wardHide === 'site' || m?.wardHide === 'forms') && sender.tab && http(sender.tab.url) ? hideMenu(m.wardHide, sender)
     : m?.wardFormMenu === true && sender.tab ? formMenu(sender)
     : typeof m?.wardFormFill === 'string' && m.wardFormFill.length < 200 && sender.tab ? fillFormFromMenu(m.wardFormFill, sender)
     : m?.bwliteSubmit && sender.tab ? submitted(sender.tab.id, sender.url, m.bwliteSubmit, sender.tab.url).then(() => null)
@@ -856,6 +857,17 @@ async function menu(sender, pk, site) {
     if (l) Object.assign(r, { logo: bw.b64(l.bytes), tone: l.tone });
   }));
   return out;
+}
+
+// Ward local patch: the menu's own off switches. 'site' blocks the tab's site (as Settings > Block, so no menu, save
+// offers or passkey prompts there); 'forms' turns off the menu under card and address fields. Both only take Ward
+// away, and the site is the tab's as Chrome reports it, so a page gains nothing by sending this. Undo in Settings.
+async function hideMenu(what, sender) {
+  if (what === 'forms') return local.set({ menuForms: false }).then(() => null);
+  const host = new URL(sender.tab.url).hostname.replace(/^www\./, '');
+  const { blockedSites } = await local.get('blockedSites'), list = bw.blockedSites(blockedSites);
+  if (bw.blockedSites([host]).length && !bw.siteBlocked(list, sender.tab.url)) await local.set({ blockedSites: [...list, host] });
+  return null;
 }
 
 // Ward: the menu's locked row, Unlock Ward… in the right-click menu, the shortcut on a locked vault. The toolbar popup

@@ -118,7 +118,9 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
       b, small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       b { font-weight: 600; } small { color: var(--muted); font-size: 11.5px; }
       .link { margin-top: 4px; padding: 7px 8px 3px; border-top: 1px solid var(--line); border-radius: 0; color: var(--muted); font-size: 12px; }
-      .link.on { color: var(--fg); } .hint { margin: 0; padding: 7px 8px; border: 0; border-radius: 8px; }`));
+      .link.on { color: var(--fg); } .hint { margin: 0; padding: 7px 8px; border: 0; border-radius: 8px; }
+      .foot { display: flex; gap: 4px; margin-top: 4px; border-top: 1px solid var(--line); }
+      .foot .link { width: auto; margin: 0; border: 0; }`));
     const box = root.appendChild(el('div'));
     box.className = 'box';
     box.addEventListener('pointermove', (e) => e.isTrusted && menuRows.includes(e.target.closest?.('button')) && highlight(menuRows.indexOf(e.target.closest('button'))));
@@ -174,8 +176,16 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
       const b = box.appendChild(el('button', hint.hint));
       b.className = 'link hint';
       pick(b, () => { pressedOn = field; pressedPath = null; pressedAt = performance.now(); maybeShow(field); });
+    } else {
+      // Ward local patch: switch the menu off from the menu itself, on this site or (under a card or address field) for those
+      const foot = box.appendChild(el('div'));
+      foot.className = 'foot';
+      const off = (text, title, what) => { const b = foot.appendChild(el('button', text)); b.className = 'link'; b.title = title; pick(b, { wardHide: what }); };
+      off('Hide on this site', 'No Ward menu, save offers or passkey prompts on this site. Undo in Settings > Blocked sites.', 'site');
+      if (logins.some((l) => l.form || l.what)) off('Hide for cards and addresses', 'No Ward menu under card and address fields on any site. Undo in Settings > Autofill.', 'forms');
     }
-    highlight(hint ? -1 : 0); // no highlight: Enter stays the page's
+    // the first row starts highlighted (Enter fills it); never a hint or Hide switch (Ward local patch), arrows still reach them
+    highlight(!hint && menuRows[0] && !menuRows[0].closest('.foot') ? 0 : -1);
     document.documentElement.append(menu);
     menuShownAt = performance.now();
     menuRect = rectOf(menu);
