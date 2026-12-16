@@ -478,6 +478,10 @@ chrome.contextMenus?.onClicked.addListener(async (info, tab) => {
 
 // --- save offers: remembered per tab when a login is submitted, offered once the page has moved on -----------
 
+// How long a save offer (and the bar that shows it) lasts. The bar removes itself at the same time (savebar.js), so it
+// never offers a save that Review save would refuse.
+const SAVE_TTL = 5 * 60e3;
+
 // session storage pending:<tabId> -> { at, username, url, origin, offer? }: the service worker is stopped when idle,
 // often between the two steps of a two-step login
 async function submitted(tabId, url, credentials, tabUrl) {
@@ -518,7 +522,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (!http(tab.url) || bw.baseDomain(current.hostname) !== p.offer.domain) return;
   const key = crypto.randomUUID();
   const version = stateVersion;
-  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + 60e3 } });
+  await session.set({ [`save:${key}`]: { ...p.offer, tabId, expires: Date.now() + SAVE_TTL } });
   const one = p.offer.kind === 'add' && p.offer.vault && onlyVault(await vault())?.id === p.offer.vault;
   if (version !== stateVersion) return session.remove(`save:${key}`);
   await offerBar(tabId, key, one ? 'new' : undefined, one ? { site: new URL(p.offer.origin).hostname, user: p.offer.username } : {});
@@ -600,7 +604,7 @@ async function offerDraft(tabId, tab) {
   const identity = addressy && !known ? id : null;
   if (!card && !identity) return;
   const save = crypto.randomUUID();
-  await session.set({ [`save:${save}`]: { kind: 'form', card, identity, origin: d.origin, domain: d.domain, tabId, expires: Date.now() + 120e3 } });
+  await session.set({ [`save:${save}`]: { kind: 'form', card, identity, origin: d.origin, domain: d.domain, tabId, expires: Date.now() + SAVE_TTL } });
   if (version !== stateVersion) return session.remove(`save:${save}`);
   const what = card && identity ? 'card and address' : card ? 'card' : 'address';
   await offerBar(tabId, save, what);
@@ -1046,7 +1050,7 @@ async function otpCode(sender) {
 const frameOf = (sender) => (sender.documentId ? { tabId: sender.tab.id, documentIds: [sender.documentId] } : { tabId: sender.tab.id, frameIds: [sender.frameId] });
 // the save bar (savebar.js) goes in only to offer a save
 const offerBar = (tabId, key, what, login = {}) => chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['savebar.js'] })
-  .then(() => chrome.tabs.sendMessage(tabId, { bwliteBar: key, what, ...login }, { frameId: 0 })).catch(() => session.remove(`save:${key}`));
+  .then(() => chrome.tabs.sendMessage(tabId, { bwliteBar: key, what, ttl: SAVE_TTL, ...login }, { frameId: 0 })).catch(() => session.remove(`save:${key}`));
 const signInFrame = (sender) => chrome.scripting.executeScript({ target: frameOf(sender), files: ['signin.js'] }).then(() => null, () => null);
 async function formMenu(sender) {
   const top = sender.tab.url;

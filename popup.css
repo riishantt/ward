@@ -1,15 +1,18 @@
-/* Ward popup. System font, light/dark from the OS (or Settings > Appearance), one accent colour. */
-:root { --bg: #14171c; --panel: #1b1f26; --raised: #232831; --fg: #e8ebf0; --muted: #8b93a1; --line: #2a303a; --accent: #4f8cff; --on-accent: #fff;
-  --ok: #34c759; --err: #ff6b6b; --radius: 8px; color-scheme: dark; }
-:root[data-theme="light"] { --bg: #fff; --panel: #f6f7f9; --raised: #eef0f3; --fg: #14171c; --muted: #6b7280; --line: #e3e6ea; --accent: #2f6fec;
-  --ok: #16a34a; --err: #c62828; color-scheme: light; }
+/* Ward popup: safe enamel and brass (SYSTEM.md "Tokens"). Green-grey enamel, one brass accent, serif nameplates over a
+   system sans body. Light/dark from the OS (or Settings > Appearance). */
+:root { --frame: #0b110f; --bg: #151f1b; --panel: #1b2722; --raised: #24322c; --fg: #e4ece6; --muted: #8c9d94; --line: #2a3a33; --accent: #d6ac4f; --on-accent: #1c1505;
+  --ok: #5cc98e; --err: #f2735f; --radius: 8px; --serif: ui-serif, "New York", "Iowan Old Style", Georgia, serif; color-scheme: dark; }
+:root[data-theme="light"] { --frame: #e2e9e4; --bg: #fafcfa; --panel: #eef3ef; --raised: #e3eae5; --fg: #12201a; --muted: #5b6b63; --line: #d2dcd5; --accent: #8a6512; --on-accent: #fff;
+  --ok: #1f8a4c; --err: #b93a2b; color-scheme: light; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { overflow-x: hidden; }
 body { margin: 0; width: 380px; max-height: 580px; background: var(--bg); color: var(--fg); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
 main { padding: 12px; }
-h1 { font-size: 15px; font-weight: 650; margin: 0 0 12px; }
-h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 600; margin: 16px 0 6px; }
+/* nameplates: view titles and the wordmark are set in the serif, like the maker's plate on a safe door */
+h1 { font: 600 17px/1.25 var(--serif); letter-spacing: -.005em; margin: 0 0 12px; }
+h2 { font-size: 12px; color: var(--muted); font-weight: 600; margin: 18px 0 6px; }
+::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 form { display: grid; gap: 10px; }
 label, .field { display: grid; gap: 4px; color: var(--muted); font-size: 11.5px; }
 .urls { display: grid; gap: 6px; } /* a login's URLs: input, match detection, remove */
@@ -27,7 +30,7 @@ select { padding-right: 24px; background-image: linear-gradient(45deg, transpare
   background-position: right 13px center, right 9px center; background-size: 4px 4px; background-repeat: no-repeat; }
 button { padding: 6px 11px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); color: var(--fg); font: inherit; cursor: pointer; white-space: nowrap; }
 button:hover:not(:disabled) { border-color: var(--muted); }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 650; }
 button.primary:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--accent); }
 button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -57,7 +60,8 @@ input[type="checkbox"]:checked { background: var(--accent); border-color: var(--
 
 /* top bar and search */
 .bar { display: flex; align-items: center; gap: 4px; margin: -4px 0 8px; }
-.brand { font-weight: 700; margin-right: auto; }
+.brand { font: 600 18px/1 var(--serif); letter-spacing: -.01em; margin-right: auto; padding-left: 2px; }
+body.window .brand { font-size: 14px; color: var(--muted); } /* a window's own title is the nameplate there; the brand only signs it */
 .bar button { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 0; background: none; color: var(--muted); }
 .bar button:hover:not(:disabled) { background: var(--raised); color: var(--fg); }
 .bar h1 { margin: 0 auto 0 0; min-width: 0; overflow-wrap: anywhere; } /* a view's title with its icon buttons (item details) */
@@ -74,8 +78,8 @@ nav.kinds button:hover { color: var(--fg); }
 .list > .muted { margin: 0; } /* the empty note in a list (Never offered: None.) sits under its label */
 .muted + .list { margin-top: -4px; } /* a note's line sits close to the list it introduces */
 .list { display: flex; flex-direction: column; gap: 1px; max-height: 430px; overflow-y: auto; overflow-x: hidden; margin: 0 -4px; padding: 0 4px; scrollbar-width: thin; }
-.group { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding: 10px 6px 3px; }
-.group button { text-transform: none; letter-spacing: normal; font-size: 11.5px; padding: 0 4px; }
+.group { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 600; color: var(--muted); padding: 12px 6px 3px; }
+.group button { font-weight: 400; padding: 0 4px; }
 .item { position: relative; display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 10px; cursor: default; min-height: 44px; }
 .item:hover { background: var(--panel); }
 .item.sel { background: var(--raised); }
@@ -117,9 +121,11 @@ button.touch { display: block; width: 100%; margin: 0 0 12px; }
 /* gate: the unlock, sign-in and two-step views (SYSTEM.md "Gate"). One column: the brand mark, a title and one line
    under it, who is signing in (.who), the way in (button.block, full width), then the way out in the footer. */
 .gate { width: 100%; max-width: 320px; margin: 0 auto; padding-top: 28px; }
-.gate .mark { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin: 0 auto 14px; border-radius: 12px;
-  background: var(--accent); color: var(--on-accent); }
-.gate h1 { font-size: 17px; text-align: center; margin: 0 0 4px; }
+/* the mark: a brass escutcheon, its rings the wards of a lock */
+.gate .mark { display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; margin: 0 auto 22px; border-radius: 50%;
+  background: var(--accent); color: var(--on-accent); box-shadow: inset 0 0 0 4px var(--accent), inset 0 0 0 5px color-mix(in srgb, var(--on-accent) 30%, transparent),
+  0 0 0 6px color-mix(in srgb, var(--accent) 16%, transparent), 0 0 0 12px color-mix(in srgb, var(--accent) 7%, transparent); }
+.gate h1 { font-size: 23px; text-align: center; margin: 0 0 6px; }
 .gate .lede { text-align: center; color: var(--muted); margin: 0 0 16px; }
 .gate form { margin: 0; }
 .gate form > p { margin: 0; }
@@ -189,16 +195,30 @@ main.has-split { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: c
 .bar.top .brand { margin-right: 6px; }
 .bar.top header { flex: 1; min-width: 0; margin: 0 4px 0 0; }
 .bar.top header input { padding: 7px 0; }
+/* Frame and sheet: the bar and the list sit on the --frame; the details are a --bg sheet set into it. The selected row
+   takes the sheet's colour and runs into it with inverted corners, the way a key's bit sits in the lock: it shows which
+   item the sheet is about without a rule or a highlight. */
+body:has(> main.has-split) { background: var(--frame); }
 .split { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
-  margin: 0 -12px; border-top: 1px solid var(--line); }
-.side { display: flex; flex-direction: column; min-height: 0; padding: 8px 8px 8px 12px; border-right: 1px solid var(--line); }
-.side .list { flex: 1 1 0; min-height: 0; max-height: none; contain: strict; } /* a keystroke lays out the rows once, inside the list only */
+  margin: 0 -12px; }
+.side { --row-hover: color-mix(in srgb, var(--bg) 45%, var(--frame)); display: flex; flex-direction: column; min-height: 0; padding: 4px 0 8px 12px; }
+.side .list { flex: 1 1 0; min-height: 0; max-height: none; contain: strict; margin: 0; padding: 0; } /* a keystroke lays out the rows once, inside the list only */
+.side nav.kinds, .side .group, .side footer, .side .empty, .side > .err { margin-right: 12px; }
+.side nav.kinds button.on { background: var(--bg); }
+.side .item { margin-right: 10px; }
+.side .item:hover { background: var(--row-hover); }
+.side .item:hover .acts { background: var(--row-hover); box-shadow: -14px 0 10px -4px var(--row-hover); }
+.side .item.sel { margin-right: 0; border-radius: 10px 0 0 10px; background: var(--bg); }
+.side .item.sel .acts { background: var(--bg); box-shadow: -14px 0 10px -4px var(--bg); right: 16px; }
+.side .item.sel::before, .side .item.sel::after { content: ''; position: absolute; right: 0; width: 10px; height: 10px; pointer-events: none; }
+.side .item.sel::before { top: -10px; background: radial-gradient(circle at 0 0, transparent 9.5px, var(--bg) 10px); }
+.side .item.sel::after { bottom: -10px; background: radial-gradient(circle at 0 100%, transparent 9.5px, var(--bg) 10px); }
 .side footer { margin-top: 6px; }
-.pane { position: relative; min-height: 0; overflow: hidden; }
+.pane { position: relative; min-height: 0; overflow: hidden; background: var(--bg); border-radius: 14px 0 0 0; }
 .side, .pane { contain: strict; } /* sized by the grid: a keystroke's new rows or a new selection lay out inside their pane only */
-.detail, .genpanel { position: absolute; inset: 0; overflow-y: auto; padding: 14px 16px; scrollbar-width: thin; }
+.detail, .genpanel { position: absolute; inset: 0; overflow-y: auto; padding: 18px 20px; scrollbar-width: thin; }
 .dhead { gap: 12px; margin: 0 0 12px; }
-.dhead h1 { font-size: 17px; }
+.dhead h1 { font-size: 21px; }
 .av.big { width: 40px; height: 40px; border-radius: 10px; font-size: 18px; }
 /* Ward local patch: a login's site logo from the browser's favicon cache, on the theme's raised tile; a logo too close
    to that colour (popup.js faviconTone) gets a contrasting one */
@@ -216,7 +236,7 @@ main.has-split { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: c
 .detail .edited { margin: 12px 0 0; font-size: 11.5px; }
 .kv .actions .slot { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); }
 /* Generator panel: slides over the detail pane from the right; the list stays beside it */
-.genpanel { background: var(--bg); border-left: 1px solid var(--line); box-shadow: -10px 0 24px -12px #0006; transform: translateX(100%); transition: transform .16s cubic-bezier(.2, 0, 0, 1); }
+.genpanel { background: var(--bg); box-shadow: -10px 0 24px -12px #0006; transform: translateX(100%); transition: transform .16s cubic-bezier(.2, 0, 0, 1); }
 .genpanel.open { transform: none; }
 .genpanel .bar { margin: -4px -6px 12px 0; }
 .genpanel > .inline { margin: 0 0 10px; }

@@ -2,7 +2,7 @@
 // builds on) only while Settings > Autofill shows the menu, never on blocked sites.
 if (globalThis.wardPage && !globalThis.wardMenu) {
   globalThis.wardMenu = true;
-  const { ask, loginFields, THEME, filling, deepInputs, deepActive, deepClosest, realTarget, hostHints, fadeOut } = globalThis.wardPage;
+  const { ask, loginFields, THEME, filling, deepInputs, deepActive, deepClosest, realTarget, hostHints, fadeOut, onTop } = globalThis.wardPage;
   // --- menu under a login field: logins for this frame's site. A closed shadow root on a plain div (never a custom tag
   // the page could define) hides the usernames; only a real click fills.
   let menu, menuFor, menuShownAt = 0, menuVisible = null, menuWatch;
@@ -52,12 +52,20 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
   };
   const ICON = { lock: 'M6 11h12v9H6zM8 11V8a4 4 0 0 1 8 0v3', card: 'M3 6h18v12H3zM3 10h18M7 15h3', // popup.js ICONS
     person: 'M12 5a3 3 0 1 0 0 6a3 3 0 0 0 0-6M6 19a6 6 0 0 1 12 0' };
-  const PALETTE = ['#2f6fec', '#e2553f', '#16a34a', '#9333ea', '#ea8a0c', '#0891b2', '#db2777', '#4b5563']; // popup.js
+  const PALETTE = ['#3a6fb0', '#c2513d', '#2e8a5a', '#7b56b5', '#c9852a', '#24879a', '#b54670', '#5a6670']; // popup.js
   const hue = (s) => PALETTE[[...String(s || '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
   // Ward: the page never sees presses on the menu (southwest.com's login popover closes on any outside mouseup).
   // document_start, so these run before the page's window listeners; the click goes to the row under the pointer.
   let menuRoot, menuActions = new Map(), menuRows = [], menuOn = -1;
-  const highlight = (i) => { menuOn = i; menuRows.forEach((b, n) => b.classList.toggle('on', n === i)); };
+  const highlight = (i) => {
+    menuOn = i;
+    menuRows.forEach((b, n) => b.classList.toggle('on', n === i));
+    // Ward local patch: keep the highlighted row in view when the rows scroll (menu capped to the window)
+    const b = menuRows[i], p = b?.parentElement;
+    if (!p?.classList.contains('rows')) return;
+    if (b.offsetTop < p.scrollTop) p.scrollTop = b.offsetTop;
+    else if (b.offsetTop + b.offsetHeight > p.scrollTop + p.clientHeight) p.scrollTop = b.offsetTop + b.offsetHeight - p.clientHeight;
+  };
   for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'auxclick', 'dblclick', 'contextmenu']) {
     addEventListener(t, (e) => {
       if (!menu || e.target !== menu) return;
@@ -103,8 +111,9 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     menuActions = new Map();
     menuRows = [];
     root.append(el('style', `${THEME}
-      .box { min-width: ${Math.max(r.width, 240)}px; max-width: 360px; padding: 4px; }
-      .head { padding: 4px 8px 2px; font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+      .box { min-width: ${Math.max(r.width, 240)}px; max-width: 360px; padding: 4px; display: flex; flex-direction: column; }
+      .rows { position: relative; flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+      .head { padding: 5px 8px 3px; font: 600 14px/1 ui-serif, "New York", "Iowan Old Style", Georgia, serif; color: var(--fg); }
       button { all: unset; display: flex; align-items: center; gap: 10px; box-sizing: border-box; width: 100%; padding: 6px; border-radius: 8px; cursor: pointer; }
       button.on { background: var(--raised); } button:active { background: var(--line); }
       .av { width: 28px; height: 28px; border-radius: 7px; flex: none; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; }
@@ -126,8 +135,10 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     box.addEventListener('pointermove', (e) => e.isTrusted && menuRows.includes(e.target.closest?.('button')) && highlight(menuRows.indexOf(e.target.closest('button'))));
     const hint = logins.find((x) => x.hint);
     if (!hint) box.appendChild(el('div', 'Ward')).className = 'head';
+    const rows = box.appendChild(el('div')); // Ward local patch: the rows scroll when the menu won't fit the window
+    rows.className = 'rows';
     const row = (avatar, colour, name, sub) => {
-      const b = box.appendChild(document.createElement('button'));
+      const b = rows.appendChild(document.createElement('button'));
       const av = el('span', avatar);
       av.className = 'av';
       av.style.background = colour;
@@ -149,13 +160,13 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     const locked = logins.find((x) => x.locked);
     if (locked) {
       lockedFor = field; lockedVal = field.value; lockedWhat = locked.what || 'logins';
-      pick(iconRow(ICON.lock, '#6b7280', locked.signin ? 'Sign in to Ward' : 'Ward is locked',
+      pick(iconRow(ICON.lock, '#66756e', locked.signin ? 'Sign in to Ward' : 'Ward is locked',
         `${locked.signin ? 'Sign in' : 'Unlock'} to fill your ${locked.what || 'logins'}`), { wardUnlock: true });
     } else lockedFor = null, reopenAt = 0;
     // Ward: cards or identities under a card or address field; a pick fills the whole form (background.js)
     for (const l of logins.filter((x) => x.form)) {
       const card = l.form === 'card';
-      pick(iconRow(card ? ICON.card : ICON.person, card ? '#374151' : '#0891b2', l.name, [l.detail, l.vault].filter(Boolean).join(' · ')), { wardFormFill: l.k });
+      pick(iconRow(card ? ICON.card : ICON.person, card ? '#3d4a45' : '#24879a', l.name, [l.detail, l.vault].filter(Boolean).join(' · ')), { wardFormFill: l.k });
     }
     for (const l of logins.filter((x) => !x.device && !x.locked && !x.form && !x.hint)) {
       const sub = [l.pk && 'Passkey', l.username || '(no username)', l.vault].filter(Boolean).join(' · ');
@@ -186,7 +197,16 @@ if (globalThis.wardPage && !globalThis.wardMenu) {
     }
     // the first row starts highlighted (Enter fills it); never a hint or Hide switch (Ward local patch), arrows still reach them
     highlight(!hint && menuRows[0] && !menuRows[0].closest('.foot') ? 0 : -1);
-    document.documentElement.append(menu);
+    onTop(menu, field, { moved: () => (menuShownAt = performance.now()), hidden: closeMenu }); // above a modal dialog the field is in (inpage.js)
+    // Ward local patch: keep the whole menu in the window. Below the field when it fits, else on the roomier side,
+    // capped to that side's height (the rows scroll); pulled left when it would run off the right edge.
+    const m = menu.getBoundingClientRect(), below = innerHeight - r.bottom - 12, above = r.top - 12;
+    if (m.height > below) {
+      const up = above > below, room = Math.max(up ? above : below, 120);
+      box.style.maxHeight = `${room}px`;
+      if (up) menu.style.top = `${Math.max(8, r.top - 4 - Math.min(m.height, room))}px`;
+    }
+    if (m.right > innerWidth - 8) menu.style.left = `${Math.max(8, innerWidth - 8 - m.width)}px`;
     menuShownAt = performance.now();
     menuRect = rectOf(menu);
     // any change the page makes to the menu element (position, style, attributes) closes it

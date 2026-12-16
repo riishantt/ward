@@ -147,7 +147,7 @@ const accountTask = (a, fn) => withStateLock(async () => {
   return fn(current);
 });
 // One color per vault, by its place in the vault order.
-const COLORS = ['#4f9dff', '#f0a03c', '#3fbf7f', '#c678dd', '#e5605a'];
+const COLORS = ['#4a7fc0', '#3f9a6b', '#8a64c2', '#c4574a', '#2f8d9e'];
 const vaultTag = (id) => h('span', { className: 'vault', title: 'Vault' }, h('i', { style: `background: ${COLORS[rank(id) % COLORS.length]}` }), h('span', {}, acct(id)?.label));
 // used: { 'account:cipher': time of last fill or passkey sign-in }, kept on this computer only, like Bitwarden's last used.
 const markUsed = (i) => {
@@ -1088,7 +1088,7 @@ function icon(name, size = 16) {
   svg.append(path);
   return svg;
 }
-const PALETTE = ['#2f6fec', '#e2553f', '#16a34a', '#9333ea', '#ea8a0c', '#0891b2', '#db2777', '#4b5563'];
+const PALETTE = ['#3a6fb0', '#c2513d', '#2e8a5a', '#7b56b5', '#c9852a', '#24879a', '#b54670', '#5a6670'];
 const hue = (s) => PALETTE[[...String(s || '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % PALETTE.length];
 // Ward local patch: a login's site logo from the browser's favicon cache (favicon.js), on a tile popup.css colours
 // by the logo's tone. One object URL per logo for this popup's lifetime.
@@ -1110,7 +1110,7 @@ function avatar(i, big) {
     });
     return el;
   }
-  return h('span', { className, style: `background:${t === 3 ? '#374151' : t === 4 ? '#0891b2' : '#6b7280'}` }, icon(t === 3 ? 'card' : t === 4 ? 'person' : 'note', big ? 22 : 16));
+  return h('span', { className, style: `background:${t === 3 ? '#3d4a45' : t === 4 ? '#24879a' : '#66756e'}` }, icon(t === 3 ? 'card' : t === 4 ? 'person' : 'note', big ? 22 : 16));
 }
 
 // Windows background.js opens for a page (passkey, save offers) share one layout, built from the popup's own parts:

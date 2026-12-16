@@ -271,6 +271,10 @@ After `git pull`, click the reload arrow on Ward's card in `vivaldi://extensions
 - Extension-internal peek bridge (0.25.1): `node test.mjs` checks that `wardPeekStatus`, `wardPeekMatches` and
   `wardPeekFill` reject web/content-script senders, never return secrets, honour `reprompt` and blocked sites, enforce
   the tab URL match guard, and invoke `fillTab`.
+- Over a modal dialog (by hand): on chatgpt.com, Log in, click the email field. Ward's menu shows above the sign-in
+  dialog (a modal `<dialog>`, in the browser's top layer) and a row fills without closing it; Esc on the dialog leaves
+  no menu behind. The menu, save bar and passkey pill show as popovers inside the nearest modal dialog, open popover or
+  fullscreen element (inpage.js `onTop`), and move out when it closes; a page that hides one closes it.
 
 ## What's not there yet
 

@@ -1,9 +1,9 @@
 // the save bar, injected by background.js only to offer a save (bwliteBar).
 if (globalThis.wardPage && !globalThis.wardSaveBar) {
   globalThis.wardSaveBar = 1;
-  const { ask, THEME, fadeOut } = globalThis.wardPage;
-  let bar, stop;
-  const removeBar = () => { stop?.(); fadeOut(bar); bar = stop = null; };
+  const { ask, THEME, fadeOut, onTop } = globalThis.wardPage;
+  let bar, stop, moved; // moved: onTop put the bar elsewhere, so the pause before a click counts starts again
+  const removeBar = () => { stop?.(); fadeOut(bar); bar = stop = moved = null; };
   const button = (root, text, onclick) => {
     const b = document.createElement('button');
     b.textContent = text;
@@ -24,6 +24,7 @@ if (globalThis.wardPage && !globalThis.wardSaveBar) {
     const guard = new MutationObserver(() => { touched = true; });
     guard.observe(host, { attributes: true });
     addEventListener('resize', resized);
+    moved = placed;
     placed();
     try {
       watch = new IntersectionObserver((en) => { const e = en.at(-1); visible = 'isVisible' in e ? e.isVisible : null; }, { trackVisibility: true, delay: 100 });
@@ -41,7 +42,7 @@ if (globalThis.wardPage && !globalThis.wardSaveBar) {
   }
   const WHAT = { card: 'a card', address: 'an address', 'card and address': 'a card and an address', code: 'a two-step setup code' };
   // what 'new': a new login for site (user), which Save stores from here; anything else, and Review, opens Ward's window.
-  const showSave = ({ bwliteBar: key, what, site, user }) => {
+  const showSave = ({ bwliteBar: key, what, site, user, ttl }) => {
     removeBar();
     const host = bar = document.createElement('div');
     bar.dataset.wardSave = '';
@@ -49,14 +50,14 @@ if (globalThis.wardPage && !globalThis.wardSaveBar) {
     const root = bar.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `${THEME}
-      .box { --ok: #34c759; display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 24px); padding: 8px 8px 8px 14px; }
-      @media (prefers-color-scheme: light) { .box { --ok: #16a34a; } }
+      .box { --ok: #5cc98e; display: flex; align-items: center; gap: 12px; max-width: calc(100vw - 24px); padding: 8px 8px 8px 14px; }
+      @media (prefers-color-scheme: light) { .box { --ok: #1f8a4c; } }
       .info { flex: 1; min-width: 0; max-width: 300px; }
       b, small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       b { font-weight: 600; } small { color: var(--muted); font-size: 11.5px; }
       p { flex: 1; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       button { font: inherit; cursor: pointer; border-radius: 8px; white-space: nowrap; }
-      .primary { padding: 6px 11px; border: 1px solid var(--accent); background: var(--accent); color: #fff; font-weight: 600; }
+      .primary { padding: 6px 11px; border: 1px solid var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 650; }
       .primary:hover:not(:disabled) { filter: brightness(1.08); }
       .primary:disabled { opacity: .45; cursor: default; }
       .primary.done { opacity: 1; border-color: var(--ok); background: none; color: var(--ok); }
@@ -82,8 +83,11 @@ if (globalThis.wardPage && !globalThis.wardSaveBar) {
       review.disabled = true;
       const result = await ask({ bwliteSaveOpen: key });
       if (bar !== host) return;
-      if (result?.opened) removeBar();
-      else review.disabled = false;
+      if (result?.opened) return removeBar();
+      // Ward local patch: refused (the offer expired, or this tab changed): say so instead of doing nothing
+      message.textContent = 'This offer is no longer available. Sign in again to save.';
+      review.remove();
+      if (save) save.remove();
     };
     let genuine, expired;
     const save = isNew && button(box, 'Save', async (e) => {
@@ -116,10 +120,12 @@ if (globalThis.wardPage && !globalThis.wardSaveBar) {
     dismiss.className = 'quiet';
     dismiss.title = 'Dismiss';
     root.append(box);
-    document.documentElement.append(bar);
-    if (!isNew) return;
-    genuine = watchBar(host, root);
-    setTimeout(() => { expired = true; if (bar === host && !save.disabled) removeBar(); }, 60e3); // background.js drops the offer then
+    // Ward local patch: in the top layer (above a modal sign-in dialog), and gone when the offer's own lifetime ends. It
+    // comes before watchBar, whose guard takes any later change to the bar's attributes for the page's doing.
+    onTop(bar, null, { moved: () => bar === host && moved?.(), hidden: () => bar === host && removeBar() });
+    if (isNew) genuine = watchBar(host, root);
+    setTimeout(() => { expired = true; if (bar === host && !save.disabled) removeBar(); }, // background.js drops the offer then
+      Number.isFinite(ttl) && ttl > 0 ? Math.min(ttl, 10 * 60e3) : 60e3);
   };
   chrome.runtime.onMessage.addListener((m) => {
     if (typeof m?.bwliteBar !== 'string' || !/^[0-9a-f-]{20,100}$/.test(m.bwliteBar) || window !== top) return;

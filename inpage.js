@@ -103,11 +103,11 @@ if (!globalThis.bwliteFill) {
   // Settings > Appearance (popup storage), so these follow the system's light/dark.
   const THEME = `
     :host { all: initial; }
-    .box { --bg: #14171c; --panel: #1b1f26; --raised: #232831; --fg: #e8ebf0; --muted: #8b93a1; --line: #2a303a; --accent: #4f8cff;
+    .box { --bg: #151f1b; --panel: #1b2722; --raised: #24322c; --fg: #e4ece6; --muted: #8c9d94; --line: #2a3a33; --accent: #d6ac4f; --on-accent: #1c1505;
       box-sizing: border-box; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 12px;
       box-shadow: 0 8px 24px #0000004d, 0 1px 3px #00000033; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
-    @media (prefers-color-scheme: light) { .box { --bg: #fff; --panel: #f6f7f9; --raised: #eef0f3; --fg: #14171c; --muted: #6b7280;
-      --line: #e3e6ea; --accent: #2f6fec; box-shadow: 0 8px 24px #0f172a1f, 0 1px 3px #0f172a14; } }
+    @media (prefers-color-scheme: light) { .box { --bg: #fafcfa; --panel: #eef3ef; --raised: #e3eae5; --fg: #12201a; --muted: #5b6b63;
+      --line: #d2dcd5; --accent: #8a6512; --on-accent: #fff; box-shadow: 0 8px 24px #12201a1f, 0 1px 3px #12201a14; } }
     .box { animation: ward-in .14s cubic-bezier(.2, 0, 0, 1); }
     @keyframes ward-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
     button { transition: background-color .1s, color .1s, filter .1s; }
@@ -119,8 +119,41 @@ if (!globalThis.bwliteFill) {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches || !host.animate) return host.remove();
     host.animate({ opacity: [1, 0] }, 100).finished.finally(() => host.remove());
   };
+  // Ward local patch: the top layer. A modal <dialog> (chatgpt.com's sign-in), an open popover or a fullscreen element
+  // paints above any z-index, and a modal dialog makes the rest of the page inert (no clicks). So Ward's own UI shows as
+  // a popover, which puts it in the top layer above what is already there, inside the nearest such element: clickable
+  // there, and a click on it is inside the dialog, so the dialog's light dismiss doesn't close it.
+  // It follows the page: a dialog that opens, closes or is removed, a popover that toggles, fullscreen. After a move,
+  // on.moved (the caller restarts its pause before a click counts); hidden by the page (hidePopover), on.hidden.
+  const dialogs = document.getElementsByTagName('dialog'); // live: no document scan per page change
+  const layerFor = (near) => {
+    try {
+      for (let n = near; n; n = n.parentElement || n.getRootNode().host) if (n.matches?.('dialog:modal, :popover-open, :fullscreen')) return n;
+      for (let i = dialogs.length - 1; i >= 0; i--) if (dialogs[i].matches(':modal')) return dialogs[i];
+      return document.fullscreenElement || document.documentElement;
+    } catch { return document.documentElement; }
+  };
+  const onTop = (ui, near, on = {}) => {
+    ui.popover = 'manual'; // before the caller's guard on attributes: nothing below writes one
+    let placed = false;
+    const place = () => {
+      if (placed && !ui.parentNode) return stop(); // Ward removed it
+      const at = layerFor(near), move = ui.parentNode !== at;
+      if (placed && !move && !ui.matches(':popover-open')) return (stop(), on.hidden?.());
+      if (move) at.append(ui); // a move hides a shown popover
+      try { ui.showPopover(); } catch {} // already shown; or no popover API: a plain fixed element
+      if (placed && move) on.moved?.();
+      placed = true;
+    };
+    const watch = new MutationObserver(place);
+    const stop = () => (watch.disconnect(), document.removeEventListener('toggle', place, true), document.removeEventListener('fullscreenchange', place));
+    place();
+    watch.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] });
+    document.addEventListener('toggle', place, true);
+    document.addEventListener('fullscreenchange', place);
+  };
   // for menu.js, which runs after this file in the same frame and world
-  globalThis.wardPage = { ask, visible, deepInputs, loginFields, THEME, filling: () => filling, deepActive, deepClosest, realTarget, hostHints, fadeOut };
+  globalThis.wardPage = { ask, visible, deepInputs, loginFields, THEME, filling: () => filling, deepActive, deepClosest, realTarget, hostHints, fadeOut, onTop };
 
   // --- logins being submitted: background.js offers to save them after the page navigates
   // Ward: only a submit that follows real user input counts, at most one every 2 s, so a page can't script

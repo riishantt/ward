@@ -20,17 +20,26 @@ All of them use the same tokens, type, avatars, rows and buttons. There is no th
 Defined once in `popup.css` `:root` (dark) and `:root[data-theme="light"]`. Use the variables; never hard-code a
 colour in a view. The only literal colours are the avatar palette and the vault colours below.
 
-- Colour: `--bg`, `--panel` (inputs, hovered rows), `--raised` (buttons, selected rows), `--fg`, `--muted`, `--line`,
-  `--accent` (the one accent; primary buttons, focus), `--on-accent`, `--ok`, `--err`. A generated value colours its
+- Direction: safe enamel and brass (0.17.x restyle). Green-grey enamel surfaces, one brass accent, serif nameplates
+  over a sans body: the look of a safe door's maker's plate, not a generic dark dashboard.
+- Colour: `--frame` (the split view's chrome: the bar and the list), `--bg` (the sheet: every view's background and
+  the detail pane), `--panel` (inputs, hovered rows), `--raised` (buttons, selected rows), `--fg`, `--muted`, `--line`,
+  `--accent` (brass, the one accent; primary buttons, focus), `--on-accent` (dark on brass in dark mode, white in light;
+  set in both themes, never assume white), `--ok`, `--err`. A generated value colours its
   digits `--accent` and its symbols `--err` (`.genout .d`, `.s`); the strength meter is `--err`, `--accent`, `--ok`.
 - Shape: `--radius` 8px for controls; 10px for rows and the search field; 12px for the in-page boxes; 7px avatars. The
   passkey pill alone is fully round (999px): its bar, its mark and its buttons.
-- Type: system font, 13px/1.4 body; h1 15px/650; small and labels 11.5px; section and group headers 10.5 to 11px
-  uppercase, letter-spaced, muted.
+- Type: system sans, 13px/1.4 body; small and labels 11.5px. Nameplates use `--serif` (`ui-serif`, New York on macOS,
+  then Iowan Old Style and Georgia), weight 600: every `h1` (17px; the detail head 21px, a gate 23px) and the `.brand`
+  wordmark (18px; 14px and muted in a window Ward opens for a page, where the title is the nameplate). Section (`h2`,
+  12px) and group headers (11.5px) are sentence case, semibold, muted: no uppercase, no letter-spacing. Secrets and
+  generated values stay monospace.
 - Spacing: 12px window padding; 6, 8 or 10px gaps.
 - Avatars: 28px rounded squares, white initial on `PALETTE[hue(name)]` (`popup.js`); cards, identities and notes use
   their icon. The detail pane's head uses the same avatar at 40px (`.av.big`, 10px radius, `avatar(i, true)`). A new login's avatar uses the name it will be saved under, so it matches the vault later.
-- Vault colours: `COLORS` in `popup.js`, one per vault by order.
+  The palette is enamel tones (muted blue, red, green, violet, ochre, teal, rose, slate) so avatars sit with the brass
+  instead of shouting over it; the icon avatars use card `#3d4a45`, identity `#24879a`, note and lock `#66756e`.
+- Vault colours: `COLORS` in `popup.js`, one per vault by order, from the same enamel family.
 - Light and dark are both first-class. Check every change in both.
 
 `inpage.js` can't load `popup.css` (it renders inside the page), so it carries a copy of the colour tokens, and
@@ -53,7 +62,7 @@ copies drift ("design tokens in step").
   replaces it (the unlock screen; other fields keep their error line under the form).
 - Gates (`gate(heading, lede, ...)`): the views that stand between the user and Ward: the unlock screen, sign-in
   (first run and Add vault) and the two-step prompts. One centred column, at most 320px: the brand mark (`.mark`, the
-  shield on an accent tile), the title, one muted `.lede` line, then the parts. Who is signing in is a `.who` row
+  shield on a round brass escutcheon whose fading rings are the wards of a lock), the title, one muted `.lede` line, then the parts. Who is signing in is a `.who` row
   (avatar, name, detail line; panel background, 10px radius); several locked vaults are one `.who` each under an `h2`.
   The way in is one `.block` button, and it is the only accent button in the view. With Touch ID, Touch ID is that
   button and the password form sits below an `.or` divider ("or use master password"), its Unlock is plain. When Touch
@@ -76,8 +85,12 @@ copies drift ("design tokens in step").
   500x560.
 - Split vault view (`vaultView()`, `.split`): the bar across the top (brand, the search field, then the icon buttons:
   New item, Generator, Sync, Lock, Settings, and Open in a new window when in the toolbar popup); under it the list on the left (`.side`, 300px: chips, groups, rows,
-  the status line and the vaults footer) and the selected item's details on the right (`.pane`), divided by `--line`
-  rules, each scrolling on its own. Something is always selected: this site's best login, else the first row; arrows
+  the status line and the vaults footer) and the selected item's details on the right (`.pane`), each scrolling on its
+  own. Frame and sheet, Ward's signature: the bar and the list sit on `--frame`; the pane is a `--bg` sheet set into
+  it (14px top-left corner, no rules between them). The selected row takes the sheet's colour, runs to the list's right
+  edge and joins the sheet with inverted 10px corners (`.side .item.sel::before/::after`), like a key's bit in the lock,
+  so the sheet visibly belongs to that row. Hovered rows use `--row-hover`, a mix of the two. Nothing may draw a rule
+  along the sheet's left edge (the generator panel has no left border for this reason). Something is always selected: this site's best login, else the first row; arrows
   move the selection, Enter fills (or opens what can't be filled), as in the one-column list.
 - Detail pane (`.pane .detail`, `showDetail()`): built from the list's own entry when the selection changes, never
   per keystroke while it stays, then redrawn from the full item (one cipher decrypted: custom fields, notes, password
@@ -140,8 +153,8 @@ copies drift ("design tokens in step").
   fills, a passkey row signs in to the page's own site (like Fill; no window). When Ward holds the page's passkey
   autofill request, passkey rows come first (their detail line starts with "Passkey · ") and the menu ends with one
   `.link` row, "Use device or security key", the same escape hatch as the passkey window.
-  Under a card or address field the rows are cards or identities with the popup's icon avatars (card on `#374151`,
-  person on `#0891b2`), the item's name and the list's detail line ("Visa •••• 1111 · 03/29", "Ann Lee · Austin");
+  Under a card or address field the rows are cards or identities with the popup's icon avatars (card on `#3d4a45`,
+  person on `#24879a`), the item's name and the list's detail line ("Visa •••• 1111 · 03/29", "Ann Lee · Austin");
   a click fills the whole form.
   The save bar has two forms. Something to review: one line ("Ward found a login to save.") and the primary "Review
   save". A new login with one vault, open: the title names the site ("Save this login for news.example?") over the muted
@@ -160,6 +173,9 @@ copies drift ("design tokens in step").
   Every menu ends with a `.foot`: a `--line` rule, then `.link`s side by side that switch the menu off from where it
   annoys. "Hide on this site" adds the tab's site to Blocked sites; under a card or address field "Hide for cards and
   addresses" turns that menu off everywhere. Both act on a genuine click and are undone in Settings.
+  The menu always fits the window: it opens 4px below the field when it fits, otherwise on whichever side has more
+  room, capped to that side (8px margin). Only the rows (`.rows`) scroll, so the "Ward" heading and the `.foot` stay
+  in view. It moves left when it would run off the right edge.
 - The passkey pill (`pill.js`) is Ward's first answer when a site asks for a passkey (a modal sign-in, e.g. after its
   "Use passkey" button) and an open vault holds one for it. A bar centred at the top of the page, 12px down: the mark
   (the shield on an accent circle), the passkey's login (name over username, the vault after it with several), one
