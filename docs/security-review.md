@@ -15,7 +15,8 @@ before fixing. Status reflects the current `main`.
   storage stays trusted-only. `bridge.js` copies allow-listed fields only. Passkey origin comes from
   `sender.origin`; the rpId must be the host or a registrable parent, never a public suffix.
 - **Filling:** always needs a user action. Frames are re-checked from the content-script side by `documentIds`.
-  The login is chosen from the top-level URL, so a bank iframe inside evil.com is never filled.
+  The toolbar popup and shortcut choose the login from the top-level URL. The in-page menu also works in a login frame
+  embedded in another site: it offers that frame's own logins, fills on the user's pick, and never signs in there (0.30.2).
 - **XSS:** no `innerHTML`/eval/`new Function`. The `h()` helper sets properties and text nodes. In-page UI uses
   closed shadow roots. CSP `script-src 'self' 'wasm-unsafe-eval'`.
 - **Lock/remove:** drops `persistKey` before clearing session storage, under one Web Lock, with version checks.
@@ -37,7 +38,7 @@ before fixing. Status reflects the current `main`.
 | L1 | Low | "Starts with" match compared raw strings (`https://bank.com` matched `https://bank.com.evil.net`) | **Fixed**: origin must match first |
 | L2 | Low | Regex match type can hang the service worker with a catastrophic pattern | Open |
 | L3 | Low | A page could make Ward fetch `https://<any host or IP>/.well-known/webauthn` before any vault check | **Fixed**: vault check first; IP and dotless rpIds never fetched |
-| L4 | Low | Passkey windows can open without a user gesture; UV flag always set; re-prompt ignored for passkeys | Open |
+| L4 | Low | Passkey windows can open without a user gesture; UV flag always set; re-prompt ignored for passkeys | **Re-prompt fixed** (0.30.2): the passkey window asks for the master password before using or adding a passkey on such a login. Rest open |
 | L5 | Low | Save window doesn't name the site or target login | **Fixed** (0.4.4): the title names the site; the row shows the login to save or update |
 | L6 | Low | Firefox fallback could answer a passkey to a navigated frame | Open (Firefox is not a target yet) |
 | L7 | Low | Logout doesn't revoke the refresh token | Open (same as common Bitwarden practice) |
@@ -161,3 +162,38 @@ and no way for background sync or Touch ID to reopen a locked or removed vault.
 | W-L8/L9 | Low | No reconnect backoff; concurrent hub refreshes could race | **Fixed**: 1→30 min backoff, an expired session stops reconnecting until the next unlock; refreshes are serialized |
 | W-L10 | Low | The http gate drops regex URIs and single-label intranet hosts on http pages | Accepted (save those with an explicit `http://`) |
 | W-L11 | Info | A synced passkey provider syncs the PRF secret too | Documented in `touch.js` |
+
+## Extension-internal peek bridge (0.25.1)
+
+`background.js` exposes `wardPeekStatus`, `wardPeekMatches`, and `wardPeekFill` for trusted extension-origin callers
+(for example, local automation/inspection on Ward's own extension origin). Threat model and constraints (covered in
+`test.mjs`):
+
+- **Origin gate:** `fromExt()` requires `sender.id === chrome.runtime.id`, `!sender.tab`, and
+  `sender.url?.startsWith(chrome.runtime.getURL(''))`. Web pages, content scripts, and external extensions are rejected
+  with `undefined` (and `externally_connectable` remains unset).
+- **No secret exfiltration:** `wardPeekStatus` and `wardPeekMatches` return lock state and non-secret match metadata
+  (`k`, `name`, `username`, `vault`, `hasTotp`) only; passwords, TOTP secrets, and keys are never returned.
+- **Policy enforcement:** `wardPeekMatches` and `wardPeekFill` skip `reprompt: 1` items, honor `blockedSites`, verify
+  that the target login matches the tab URL, and check `stateVersion` around `fillTab`.
+
+## Scanner pass (0.30.3)
+
+vercel-labs/deepsec over the extension and the iOS app, each finding checked against the code. Fixed:
+
+| Where | Finding | Fix |
+|---|---|---|
+| Extension | Discarding an offline edit while it was being sent removed the last queued change instead (`splice(-1)`) | Nothing is removed when the entry is already gone |
+| Extension | A page could paint over the passkey pill or the menu with the host element's `::before`/`::after`, and a scripted `resize` re-armed a moved pill | Both are checked at the click; only real resizes count |
+| Extension | The security key prompt's origin was checked before the injection, not in it | Checked again inside the page |
+| Extension | Off-screen card and address fields were filled | Skipped, as login fields already were |
+| Extension | A page's huge "username" could fill session storage; an unknown match type broke the details; cloud attachment links went to any host | Capped; treated as Never; Bitwarden's hosts only |
+| iOS | Background syncs and token refreshes restarted the lock timer | Only the user's own actions do |
+| iOS | Signing in again made a new account id, so the PIN, the offline queue and the Face ID key were orphaned | The id is kept; a changed vault key clears the PIN and the queue |
+| iOS | Attachment downloads and queue replays went on after a lock | They stop, and a partial file is removed |
+| iOS | "Keep theirs" left later edits that carried the discarded change; a 408 counted as a refusal | Drops all of the item's queued edits; retried |
+| iOS | A blocked site with a trailing dot was not blocked; a page's password rules could spell out most of a generated password; one setting missing from an older record reset them all | Fixed |
+| iOS | An item made offline lost later edits if the connection dropped between its upload and the next sync | The queue keeps the server's id until a sync succeeds |
+| iOS | A typed password stayed on the locked screen; AutoFill and Safari used another account's older blocked sites; the AutoFill list kept the vault in memory; a security key answer after Back still signed in; copying a shared item failed after creating it | Fixed |
+
+Still open: M4 and W-M4 above. Not bugs: a passkey `rpId` that is a parent of the page's host (WebAuthn allows it).

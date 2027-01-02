@@ -20,7 +20,7 @@ const collator = { compare: (a, b) => (collatorObj ||= new Intl.Collator()).comp
 // Per account in local storage: `${id}:index4` (encrypted list; entries carry passkeys, match types, note flag), `${id}:ids`,
 // `${id}:profile`, `${id}:eq` (equivalent domain groups), `${id}:c:${cipherId}` (raw).
 // Per account in session storage: `${id}:key` and `${id}:list` (decrypted list, so an open is a read + JSON.parse).
-let st, accounts = [], keys = Object.create(null), lists = Object.create(null), vault = [], equiv = new Map(), tab, host, pageUrl, query = '', wide = false;
+let st, accounts = [], keys = Object.create(null), lists = Object.create(null), vault = [], archived = [], equiv = new Map(), tab, host, pageUrl, query = '', wide = false;
 let pageWindow = null, pageTab = null; // the browser window and tab of the page Ward is for: Scan captures it, only it
 // A trusted app's page (bw.cardApps): onApp is true there; signin is { origins, site } when its sign-in card names
 // a site, and matchUrl / siteHost are that site's (the page's own otherwise), for "here", Fill and the list heading.
@@ -29,10 +29,14 @@ let onApp = false, signin = null, matchUrl = null, siteHost = null, asked = null
 // Ward: which item type the vault view shows. Types as in Bitwarden: 1 login, 2 secure note, 3 card, 4 identity.
 let kind = 0, kindPicked = false; // 0 = all types
 const typeOf = (i) => i?.type || 1;
-const KINDS = [[1, 'Logins', 'login'], [3, 'Cards', 'card'], [4, 'Identities', 'identity'], [2, 'Notes', 'note']];
+const ARCHIVED = -1; // the iOS app's Archived chip (apple/Page shares these lines): a filter, not an item type
+const KINDS = [[1, 'Logins', 'login'], [3, 'Cards', 'card'], [4, 'Identities', 'identity'], [2, 'Notes', 'note'], [5, 'SSH keys', 'SSH key']];
 const kindName = (t) => KINDS.find(([k]) => k === t)?.[2] || 'item';
 // Reprompt-protected items ask for the master password before anything sensitive is shown or used.
 const guarded = (i, fn) => (i.reprompt ? repromptView(i, fn) : fn());
+let scope = null; // what the list is narrowed to (More): { t: 'fav' | 'archived' | 'folder' | 'col', name, a?, id? }
+const queued = new Set(); // vaults with changes made offline, still to be sent
+let waiting = null; // { n, attention } of those, for the list's banner
 // Opened by background.js for a page: #pk=<key> a passkey request or #save=<key>
 // an extension-owned save confirmation window. pk / sv are hand-offs from session storage.
 // #item=<key>: an item's details in a window of their own; popped is its hand-off.
@@ -64,12 +68,32 @@ function h(tag, props = {}, ...kids) {
 // What the view is made of is a class on <main> (popup.css lays it out by these): a :has() selector would be re-checked on every DOM change in the list, each keystroke.
 // A new view (not the first, so the popup paints at once; not a redraw of the same one) enters in 140 ms: opacity and
 // transform only, so nothing shifts or relayouts; none with reduced motion.
-let viewSig = null;
+const reducedMotion = () => !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+const fadeEl = (el, ms = 140) => !reducedMotion() && el.animate?.({ opacity: [0, 1] }, { duration: ms, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+function glidePill(nav, active, animate) {
+  if (!active || !active.offsetWidth) return;
+  let pill = nav.querySelector('.pill');
+  if (!pill) { pill = h('span', { className: 'pill', ariaHidden: 'true' }); nav.prepend(pill); nav.classList.add('has-pill'); }
+  const prev = pill._at, left = active.offsetLeft, width = active.offsetWidth;
+  pill.style.left = `${left}px`;
+  pill.style.top = `${active.offsetTop}px`;
+  pill.style.width = `${width}px`;
+  pill.style.height = `${active.offsetHeight}px`;
+  if (animate && prev && !reducedMotion()) {
+    pill.animate?.([{ transform: `translate(${prev.left - left}px, ${prev.top - active.offsetTop}px) scaleX(${prev.width / width})` }, { transform: 'none' }],
+      { duration: 180, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+  }
+  pill._at = { left, width, top: active.offsetTop };
+}
+let viewSig = null, viewSlide = 0, viewInstant = false;
 const render = (...kids) => {
   const parts = kids.filter((k) => k != null && k !== false && k !== '');
   const sig = parts[0] ? `${parts[0].tagName}.${parts[0].className} ${parts[0].textContent.slice(0, 24)}` : '';
-  if (viewSig !== null && sig !== viewSig && !globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-    app.animate?.({ opacity: [0, 1], transform: ['translateY(4px)', 'none'] }, { duration: 140, easing: 'cubic-bezier(.2, 0, 0, 1)' });
+  const slide = viewSlide, instant = viewInstant;
+  viewSlide = 0; viewInstant = false;
+  if (!instant && viewSig !== null && (slide || sig !== viewSig) && !reducedMotion()) {
+    const tf = slide ? [`translateX(${slide > 0 ? 24 : -24}px)`, 'none'] : ['translateY(4px)', 'none'];
+    app.animate?.({ opacity: [0, 1], transform: tf }, { duration: slide ? 180 : 140, easing: 'cubic-bezier(.2, 0, 0, 1)' });
   }
   viewSig = sig;
   for (const [cls, tag] of [['has-split', 'split'], ['has-gate', 'gate'], ['has-header', 'HEADER']]) app.classList.toggle(cls, parts.some((k) => (tag === 'HEADER' ? k.tagName === tag : k.classList?.contains(tag))));
@@ -325,12 +349,13 @@ async function start() {
   }
   // Restore an in-progress Add/Edit form across popup close/reopen or into a popped-out mini window.
   const draft = draftable() && s['draft:popup'];
-  if (draft && draft.view === 'edit' && [1, 2, 3, 4].includes(draft.type) && Date.now() - draft.at < DRAFT_TTL) {
+  if (draft && draft.view === 'edit' && [1, 2, 3, 4, 5].includes(draft.type) && Date.now() - draft.at < DRAFT_TTL) {
     if (draft.item && typeof draft.item.a === 'string' && typeof draft.item.id === 'string') {
       try {
         if (!keys[draft.item.a]) throw 0;
         const full = await loadItem(draft.item);
-        draft.type === 1 ? editView(full, vaultView, draft) : otherEditView(full, draft.type, null, vaultView, draft);
+        const reopen = () => (draft.type === 1 ? editView(full, vaultView, draft) : otherEditView(full, draft.type, null, vaultView, draft));
+        full.reprompt || full.raw?.reprompt ? repromptView({ ...full, a: draft.item.a }, reopen) : reopen();
         if (problems) status(problems);
         if (draftable()) refreshStale();
         return;
@@ -346,6 +371,8 @@ async function start() {
   globalThis.performance?.mark('ward:list'); // scripts/perf.mjs reads it: the list is in the DOM
   if (problems) status(problems);
   if (draftable()) refreshStale();
+  if (draftable() && queued.size) replayQueued();
+  if (popCtx?.then === 'import') tool('importView');
 }
 
 // 0.1/0.2 stored one account in flat keys. Move it into the accounts list; its cached vault is re-synced.
@@ -400,7 +427,9 @@ async function setList(a, items, persist = true) {
 
 function merge() {
   const parts = unlocked().map((a) => Array.isArray(lists[a.id]) ? lists[a.id] : []);
-  vault = parts.length === 1 ? parts[0] : parts.flat().sort(byName);
+  const all = parts.length === 1 ? parts[0] : parts.flat().sort(byName);
+  vault = all.filter((i) => !i.archivedDate); // every list, match and prompt reads this
+  archived = all.filter((i) => i.archivedDate); // only the Archived chip
 }
 
 // Loads every unlocked account that isn't loaded yet; one failing account doesn't block the others.
@@ -439,7 +468,9 @@ async function loadAccount(a, s) {
 }
 
 const loadEquiv = async () => {
-  const stored = await local.get(accounts.map((a) => `${a.id}:eq`));
+  const stored = await local.get(accounts.flatMap((a) => [`${a.id}:eq`, `${a.id}:queue`]));
+  queued.clear();
+  for (const a of accounts) if (stored[`${a.id}:queue`]) queued.add(a.id);
   equiv = new Map(accounts.map((a) => [a.id, bw.equivalents(stored[`${a.id}:eq`])]));
   return equiv;
 };
@@ -489,6 +520,7 @@ async function syncAll() {
   merge();
   vaultView();
   const problems = failures(todo, res);
+  if (queued.size) await replayQueued();
   if (problems) throw new Error(problems);
 }
 
@@ -737,21 +769,23 @@ function unlockView(message) { // message: shown under the master password (Ward
     onsubmit: (e) => {
       e.preventDefault();
       run(pinBtn, pinErr, async () => {
+        const reserved = await pin.reserveTry(local, withStateLock);
+        if (!reserved) return unlockView('Too many wrong PINs: use the master password. The PIN works again after that.');
+        st.pinUnlock = reserved;
         const wraps = pinWraps();
         const opened = await Promise.all(todo.filter((a) => wraps[a.id]).map((a) =>
           pin.unwrap(code.value, a, wraps[a.id]).then((k) => setKey(a, k)).then(() => true, (e) => e)));
         if (!opened.includes(true)) {
-          const fails = (st.pinUnlock.fails || 0) + 1;
+          const { fails } = reserved; // counted already
           if (fails >= pin.TRIES) {
             await pinStore({}, { fails }); // the wrapped keys go; the next master-password unlock makes them again
             return unlockView(`${pin.TRIES} wrong PINs: use the master password. The PIN works again after that.`);
           }
-          await pinStore(wraps, { fails });
           const wrong = opened.every((x) => x?.message === 'Wrong PIN');
           throw new Error(wrong ? `Wrong PIN. ${pin.TRIES - fails} ${pin.TRIES - fails === 1 ? 'try' : 'tries'} left before the master password is needed.`
             : [...new Set(opened.map((x) => x?.message || String(x)))].join('\n'));
         }
-        if (st.pinUnlock.fails) await pinStore(wraps, { fails: 0 });
+        await pinStore(wraps, { fails: 0 });
         await entered();
       }, 'Unlocking…').then(() => {
         if (!pinErr.textContent) return;
@@ -761,6 +795,7 @@ function unlockView(message) { // message: shown under the master password (Ward
     },
     oninput: () => code.removeAttribute('aria-invalid'),
   }, field('PIN', code), pinErr, pinBtn);
+  viewInstant = true;
   render(updateBanner(true), gate('Ward is locked', 'Unlock to fill your logins.',
     todo.length > 1 && h('h2', {}, 'Locked vaults · one password for all'),
     todo.map((a) => whoRow(vaultAvatar(a), a.label, a.email)),
@@ -778,7 +813,7 @@ function accountsView() {
     const label = h('input', { value: a.label, title: 'Label shown on this vault\'s items', onchange: () => update(a, { label: label.value.trim() || a.email }) });
     const remove = h('button', {
       className: 'danger', title: 'Log out and remove this vault from Ward',
-      onclick: () => (remove.textContent === 'Sure?' ? removeAccount(a) : (remove.textContent = 'Sure?')),
+      onclick: () => (remove.textContent.startsWith('Sure?') ? removeAccount(a) : (remove.textContent = queued.has(a.id) ? 'Sure? Unsent changes are lost' : 'Sure?')),
     }, 'Remove');
     return h('div', { className: 'row' }, vaultAvatar(a),
       h('div', { className: 'info' }, label, h('small', { title: `${a.email} · ${a.server}${keys[a.id] ? '' : ' · locked'}` }, `${a.email} · ${new URL(a.server).host}${keys[a.id] ? '' : ' · locked'}`)),
@@ -823,7 +858,8 @@ async function removeAccount(a) {
     const stored = await local.get(`${p}ids`);
     const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
     try {
-      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, ...ids.map((id) => `${p}c:${id}`)]);
+      await local.remove([`${p}index`, `${p}index2`, `${p}index3`, `${p}index4`, `${p}eq`, `${p}ids`, `${p}profile`, `${p}folders`, `${p}collections`, `${p}queue`, ...ids.map((id) => `${p}c:${id}`)]);
+      queued.delete(a.id);
     } finally {
       await session.remove([`${p}key`, `${p}list`]);
     }
@@ -857,7 +893,7 @@ async function lockAll() {
     adoptAccounts(latest);
     keys = Object.create(null);
     lists = Object.create(null);
-    vault = [];
+    vault = archived = [];
     const next = latest.map((a) => { const copy = { ...a }; delete copy.persistKey; return copy; });
     await local.set({ accounts: next }); // first, so background cannot reopen a persisted key in between
     adoptAccounts(next);
@@ -889,13 +925,20 @@ async function latestList(a) {
 // The list only holds what it shows; the details and editing need the raw cipher and its key.
 async function loadItem(i) {
   const k = `${i.a}:c:${i.id}`;
-  return fullItem(acct(i.a), (await local.get(k))[k]);
+  const item = await fullItem(acct(i.a), (await local.get(k))[k]);
+  if (!queued.has(i.a)) return item;
+  const { overlay } = await import('./offline-queue.js'); // show and edit it as it will be
+  return overlay(local, i.a, keys[i.a], item).catch(() => item);
 }
 // opts: { fill } from the vault list when the item can be filled on this page.
 const openItem = async (i, opts, confirmed) => (i.reprompt && !confirmed
   ? repromptView(i, () => openItem(i, opts, true).catch((e) => status(e.message))) : itemView(await loadItem(i), opts));
 
 const answered = new Set(); // 'account:cipher' of re-prompt items whose re-prompt was answered in this popup
+async function verify(id, password) {
+  const a = acct(id), k = a && keys[id] && await bw.unlock(password, a.email, a.kdf, a.protectedKey);
+  if (!k || !keys[id] || bw.b64(k) !== bw.b64(keys[id])) throw new Error('Wrong master password');
+}
 // Bitwarden's master password re-prompt: the password must open this vault's key again, then the list comes back and next runs.
 function repromptView(i, next) {
   const a = acct(i.a);
@@ -906,15 +949,14 @@ function repromptView(i, next) {
     onsubmit: (e) => {
       e.preventDefault();
       run(btn, err, async () => {
-        const k = a && keys[a.id] && await bw.unlock(pw.value, a.email, a.kdf, a.protectedKey);
-        if (!k || !keys[a.id] || bw.b64(k) !== bw.b64(keys[a.id])) throw new Error('Wrong master password');
+        await verify(i.a, pw.value);
         answered.add(`${i.a}:${i.id}`); // the detail pane shows its secrets (masked) from now on, in this popup only
-        vaultView();
+        if (!pk) vaultView(); // the passkey window goes straight on
         await next();
       });
     },
   }, field(`Master password for ${i.name || 'this login'}`, pw), h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: vaultView }, 'Cancel')), err);
-  render(title('Ward'), form);
+  render(...(pk ? promptHead('Confirm it\'s you') : [title('Ward')]), form);
   pw.focus();
 }
 
@@ -933,19 +975,149 @@ async function storeCipher(a, raw) {
 async function deleteItem(item) {
   const a = acct(item.a);
   if (!a || !keys[a.id]) return;
-  await bw.deleteCipher(sess(a), item.id); // outside the lock, like syncAccount
+  const later = await sendOrQueue(a, { op: 'delete', item }, () => bw.deleteCipher(sess(a), item.id)); // outside the lock, like syncAccount
   await accountTask(a, async () => {
     if (acct(a.id) !== a || !keys[a.id]) return;
-    const p = `${a.id}:`;
-    const stored = await local.get(`${p}ids`);
-    const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
-    await local.remove(`${p}c:${item.id}`);
-    await local.set({ [`${p}ids`]: ids.filter((id) => id !== item.id) });
+    if (!later) { // a queued delete keeps the stored cipher: sending it needs it
+      const p = `${a.id}:`;
+      const stored = await local.get(`${p}ids`);
+      const ids = Array.isArray(stored[`${p}ids`]) ? stored[`${p}ids`] : [];
+      await local.remove(`${p}c:${item.id}`);
+      await local.set({ [`${p}ids`]: ids.filter((id) => id !== item.id) });
+    }
     await setList(a, (await latestList(a)).filter((i) => i.id !== item.id));
     await clearDraft();
     merge();
     vaultView();
   });
+  if (later) replayQueued();
+}
+
+// Changes made offline (offline-queue.js, loaded only then). Only the popup and its window queue: a page's save offer or
+// a passkey is never put off. A vault with changes waiting queues the next one too, so they land in order.
+const offline = (e) => (e instanceof TypeError && /fetch|network/i.test(e.message)) || e?.name === 'TimeoutError';
+// Runs send(); returns false with its result in change.raw, or true once the change is queued instead.
+async function sendOrQueue(a, change, send) {
+  if (!draftable() || !queued.has(a.id)) {
+    try { return (change.raw = await send()), false; } catch (e) { if (!draftable() || !offline(e)) throw e; }
+  }
+  const { enqueue } = await import('./offline-queue.js');
+  await enqueue(local, a.id, keys[a.id], change);
+  queued.add(a.id);
+  return true;
+}
+// The list shows a queued edit at once. Its revision is marked, so the next sync reads the server's copy again.
+async function listQueued(a, id, patch) {
+  await setList(a, (await latestList(a)).map((i) => (i.id === id ? { ...i, ...patch, rev: 'queued' } : i)).sort(byName));
+  merge();
+}
+
+async function pendingInfo() {
+  let n = 0, attention = 0;
+  if (queued.size) {
+    const { pending } = await import('./offline-queue.js');
+    for (const a of unlocked().filter((x) => queued.has(x.id))) {
+      try {
+        const list = await pending(local, a.id, keys[a.id]);
+        n += list.length;
+        attention += list.filter((e) => e.conflict || e.error).length;
+        if (!list.length) queued.delete(a.id);
+      } catch { attention++; }
+    }
+  }
+  waiting = n || attention ? { n, attention } : null;
+  const bar = document.getElementById('pending');
+  if (bar) paintPending(bar);
+}
+function paintPending(bar) {
+  bar.hidden = !waiting;
+  if (!waiting) return bar.replaceChildren();
+  const { n, attention } = waiting;
+  bar.replaceChildren(h('span', {}, attention ? `${attention} offline change${attention === 1 ? ' needs' : 's need'} your answer.` : `${n} change${n === 1 ? '' : 's'} waiting to be sent.`),
+    h('button', { type: 'button', className: 'link', onclick: () => tool('queueView') }, 'Review'));
+}
+let replaying = null;
+const replayQueued = () => (replaying ||= (async () => {
+  let done = 0;
+  for (const a of unlocked()) {
+    if (!queued.has(a.id) || navigator.onLine === false) continue;
+    try {
+      const q = await import('./offline-queue.js');
+      const r = await q.replay(local, a.id, keys[a.id], sess(a));
+      done += r.done;
+      if (r.done) await syncAccount(a);
+      if (!r.left) queued.delete(a.id);
+    } catch (e) { console.warn('Offline changes not sent', e); }
+  }
+  merge();
+  await pendingInfo();
+  if (done && document.getElementById('search')) redrawList();
+})().finally(() => (replaying = null)));
+function redrawList() {
+  const q = document.getElementById('search'), focused = document.activeElement === q, at = q?.selectionStart;
+  vaultView();
+  const fresh = document.getElementById('search');
+  if (focused) (fresh.focus(), fresh.setSelectionRange?.(at, at));
+}
+globalThis.addEventListener?.('online', () => queued.size && draftable() && replayQueued());
+
+// Archive or unarchive, then back to the list; the server's reply updates this item alone.
+async function setArchived(item, on) {
+  const a = acct(item.a);
+  if (!a || !keys[a.id]) return;
+  const change = { op: on ? 'archive' : 'unarchive', item };
+  const later = await sendOrQueue(a, change, () => (on ? bw.archiveCipher : bw.unarchiveCipher)(sess(a), item.id)); // outside the lock, like syncAccount
+  await accountTask(a, async () => {
+    if (later) await listQueued(a, item.id, { archivedDate: on ? new Date().toISOString() : undefined });
+    else await storeCipher(a, change.raw);
+    vaultView();
+    status(on ? `Archived ${item.name || 'item'}.` : `Unarchived ${item.name || 'item'}.`, true,
+      ['Undo', () => setArchived(item, !on).catch((e) => status(e.message))]);
+  });
+  if (later) replayQueued();
+}
+const archiveButton = (item, ask = (fn) => fn()) => {
+  const on = !item.archivedDate;
+  const b = h('button', { type: 'button', className: 'link archive', title: on ? 'Keep it out of the list, search and autofill' : 'Put it back in the list and autofill',
+    onclick: () => ask(() => run(b, document.getElementById('status'), () => setArchived(item, on), on ? 'Archiving…' : 'Unarchiving…')) }, on ? 'Archive' : 'Unarchive');
+  return b;
+};
+
+// Favorite, Move, Clone, Attach and Archive under an item's details; the files block (attachments.js) sits above them.
+function itemActions(item, ask = (fn) => fn(), files) {
+  const link = (label, title, fn) => {
+    const b = h('button', { type: 'button', className: 'link', title, onclick: () => ask(() => run(b, document.getElementById('status'), fn)) }, label);
+    return b;
+  };
+  return h('div', { className: 'inline wrap under' },
+    link(item.fav ? 'Unfavorite' : 'Favorite', item.fav ? 'Take it out of Favorites' : 'Keep it at the top of the list', () => toggleFavorite(item)),
+    link('Move…', 'Folder and collections', () => tool('moveView', item)),
+    item.viewPassword !== false && link('Clone', 'Make a copy in your vault', () => tool('cloneItem', item)),
+    files && !item.raw?.attachments?.length && link('Attach…', 'Attach a file', () => showFiles(files, item)),
+    archiveButton(item, ask));
+}
+async function toggleFavorite(item) {
+  const a = acct(item.a);
+  const raw = await bw.api(sess(a), `/ciphers/${item.id}/partial`, 'PUT', { folderId: item.folder || null, favorite: !item.fav });
+  await accountTask(a, () => storeCipher(a, raw));
+  if (splitView()) return vaultView();
+  itemView(await loadItem(item));
+}
+async function showFiles(box, item) {
+  const { attachmentsSection } = await import('./attachments.js');
+  const full = item.raw ? item : await loadItem(item), a = acct(full.a);
+  if (!a || !keys[a.id] || !box.isConnected) return;
+  const key = `${full.a}:${full.id}`;
+  box.replaceChildren(attachmentsSection({ h, session: sess(a), item: full,
+    guard: (fn) => (full.reprompt && !answered.has(key) ? repromptView(full, fn) : fn()),
+    // the toolbar popup closes under a file dialog on some systems: choose the file in a window
+    pick: toolbar ? () => popOutApp().catch((e) => status(e.message)) : null,
+    onChange: async () => {
+      await syncAccount(a);
+      merge();
+      if (splitView()) vaultView();
+      else itemView(await loadItem(full));
+    } }));
 }
 
 async function saveItem(a, item, value, authorize = async () => true) {
@@ -956,13 +1128,20 @@ async function saveItem(a, item, value, authorize = async () => true) {
   // raw cipher here would turn a concurrent edit into an overwrite instead
   // of letting the server's lastKnownRevisionDate reject it.
   if (!await authorize()) return saved;
-  let raw;
+  const change = { op: item ? 'update' : 'create', item, v: value };
+  let later;
   try {
-    raw = await bw.saveCipher(sess(a), keys[a.id], item, value); // outside the lock, like syncAccount
+    later = await sendOrQueue(a, change, () => bw.saveCipher(sess(a), keys[a.id], item, value)); // outside the lock, like syncAccount
   } catch (e) {
     if (/\(409\)/.test(e?.message || '')) throw new Error('Login changed elsewhere; sync and try again');
     throw e;
   }
+  if (later) {
+    if (item) await accountTask(a, async () => listQueued(a, item.id, { ...strip(await loadItem({ a: a.id, id: item.id })), a: a.id, d: undefined, dv: undefined }));
+    replayQueued();
+    return true;
+  }
+  const raw = change.raw;
   await accountTask(a, async () => {
     if (!await authorize()) return;
     const sessionKey = await session.get(`${a.id}:key`);
@@ -1027,7 +1206,7 @@ async function fill(item, confirmed) {
     return keys[item.a] === key && current[`${item.a}:key`] === bw.b64(key);
   };
   const no = bw.blockedSites(st.noSignInSites); // never a re-prompt login; checked per frame too
-  const submit = st.signInAfterFill !== false && !item.reprompt && !bw.siteBlocked(no, pageUrl || '') && ((u) => !bw.siteBlocked(no, u));
+  const submit = st.signInAfterFill !== false && !item.reprompt && !bw.siteBlocked(no, pageUrl || '') && ((u) => bw.sameSite(pageUrl, u) && !bw.siteBlocked(no, u)); // not in another site's frame (background.js signInAt)
   const ok = await fillTab(tab.id, item, equiv.get(item.a), code, guard, signin, st.fillTotpNext !== false, submit).catch((e) => status(e.message));
   if (!ok) return ok === false && status('No login form for this login on the page');
   if (!await guard()) return status('Vault locked before filling finished');
@@ -1060,6 +1239,7 @@ const ICONS = {
   mail: 'M3 6h18v12H3zM3 7l9 6 9-6',
   copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
   open: 'M9 6l6 6-6 6',
+  back: 'M19 12H5M11 6l-6 6 6 6',
   eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6',
   launch: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', // pop out into a mini window of its own
   globe: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18M3 12h18M12 3c2.4 2.5 3.6 5.5 3.6 9s-1.2 6.5-3.6 9M12 3c-2.4 2.5-3.6 5.5-3.6 9s1.2 6.5 3.6 9',
@@ -1076,6 +1256,13 @@ const ICONS = {
   note: 'M6 3h9l4 4v14H6zM9 12h7M9 16h5',
   passkey: 'M9 4a3.5 3.5 0 1 0 0 7a3.5 3.5 0 0 0 0-7M3 20a6 6 0 0 1 9.5-4.9M17.5 11a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5M17.5 16v5M17.5 19h2', // as in the in-page menu
   redo: 'M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5', // generate another
+  send: 'M22 2 9 15M22 2l-7 20-6-7-7-6Z',
+  star: 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2-5.5-2.9-5.5 2.9 1-6.2L3 9.6l6.2-.9z',
+  folder: 'M3 6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  stack: 'M12 3 3 8l9 5 9-5zM3 13l9 5 9-5',
+  archive: 'M3 4h18v4H3zM5 8v12h14V8M10 12h4',
+  trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
   dice: 'M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M8.5 8.5h0M15.5 8.5h0M12 12h0M8.5 15.5h0M15.5 15.5h0',
 };
 function icon(name, size = 16) {
@@ -1110,7 +1297,7 @@ function avatar(i, big) {
     });
     return el;
   }
-  return h('span', { className, style: `background:${t === 3 ? '#3d4a45' : t === 4 ? '#24879a' : '#66756e'}` }, icon(t === 3 ? 'card' : t === 4 ? 'person' : 'note', big ? 22 : 16));
+  return h('span', { className, style: `background:${t === 3 ? '#3d4a45' : t === 4 ? '#24879a' : '#66756e'}` }, icon(t === 3 ? 'card' : t === 4 ? 'person' : t === 5 ? 'key' : 'note', big ? 22 : 16));
 }
 
 // Windows background.js opens for a page (passkey, save offers) share one layout, built from the popup's own parts:
@@ -1152,7 +1339,7 @@ const clearDraft = () => (draftable() ? session.remove('draft:popup').catch(() =
 const remember = () => session.set({ lastSearch: { query, kind, selectedKey, host, at: Date.now() } }).catch(() => {});
 // Opens Ward in a standalone mini window (#popout=) so you can flip between the page and Ward without losing state.
 // Remembers the window's moved/resized bounds in localStorage (chrome.storage writes rebuild the SW vault cache).
-async function popOutApp(defaultW = 680, defaultH = 580, before = null) {
+async function popOutApp(defaultW = 680, defaultH = 580, before = null, then = null) {
   if (before) await before();
   await remember();
   const key = crypto.randomUUID();
@@ -1161,7 +1348,7 @@ async function popOutApp(defaultW = 680, defaultH = 580, before = null) {
   if (![at?.left, at?.top, at?.width].every(Number.isFinite)) at = null;
   const w = at ? Math.min(Math.max(at.width, 380), 1040) : defaultW;
   const ht = at && Number.isFinite(at.height) ? Math.min(Math.max(at.height, 420), 900) : defaultH;
-  await session.set({ [`popout:${key}`]: { url: pageUrl, host, matchUrl, siteHost, onApp, signin, windowId: pageWindow, tabId: pageTab } });
+  await session.set({ [`popout:${key}`]: { url: pageUrl, host, matchUrl, siteHost, onApp, signin, windowId: pageWindow, tabId: pageTab, then } });
   await openWindow(`popout=${key}`, w, ht, at && { left: at.left, top: at.top });
 }
 async function trackPopoutBounds() {
@@ -1173,6 +1360,23 @@ async function trackPopoutBounds() {
 }
 let restored = false;
 const searchText = new WeakMap(); // item -> its search text, built on first search
+async function sendView(note) {
+  const head = app.firstChild, a = note ? acct(note.a) : unlocked()[0];
+  try {
+    const { openSend } = await import('./send.js');
+    const full = note && await loadItem(note);
+    if (a && keys[a.id] && head === app.firstChild)
+      openSend({ h, title, field, render, copy, vaultView, unlocked, keys, sess, accountTask }, a, full);
+  } catch { status('Could not open Send.'); }
+}
+
+// The screens behind "More" (vault-tools.js), imported only when one opens.
+const vaultUi = () => ({ h, title, field, render, run, status, icon, avatar, local, keys, sess, acct, unlocked, accountTask, syncAccount, merge,
+  storeCipher, loadItem, itemView, openItem, vaultView, answered, verify, queued, replayQueued, vault: () => vault, archived: () => archived,
+  setScope: (next) => ((scope = next), (kind = 0), (query = ''), (selectedKey = null), vaultView()),
+  newItem: (t) => ((kind = t), editView(null)), toolbar: () => toolbar, popOut: (then) => popOutApp(680, 580, null, then).catch((e) => status(e.message)) });
+const tool = (name, ...args) => import('./vault-tools.js').then((m) => m[name](vaultUi(), ...args)).catch((e) => status(e.message));
+
 function vaultView() {
   if (mode === 'item' || mode === 'qr') return window.close(); // these windows have no list: Back, a delete or a failed load close them
   if (mode === 'save' && !sv) return closeSave();
@@ -1198,7 +1402,7 @@ function vaultView() {
   const kinds = h('nav', { className: 'kinds' });
   const list = h('div', { className: 'list' });
   const canFill = unlockMode && !!pageUrl;
-  const fillable = (i) => canFill && (typeOf(i) === 1 ? here.includes(i) : (typeOf(i) === 3 || typeOf(i) === 4) && formPage);
+  const fillable = (i) => canFill && !i.archivedDate && (typeOf(i) === 1 ? here.includes(i) : (typeOf(i) === 3 || typeOf(i) === 4) && formPage);
   const open = (i) => openItem(i, fillable(i) ? { fill: () => fill(i, true) } : {}).catch((e) => status(e.message));
   const primary = (i) => (fillable(i) ? fill(i) : open(i));
   const act = (name, title, fn, className = '') => {
@@ -1209,6 +1413,7 @@ function vaultView() {
   const slot = () => h('span', { className: 'slot' });
   const sub = (i) => {
     const t = typeOf(i), c = i.card || {}, d = i.identity || {};
+    if (t === 5) return [i.sshKey?.publicKey?.split(' ')[0], i.sshKey?.keyFingerprint].filter(Boolean).join(' · ') || 'SSH key';
     return t === 1 ? i.username || '(no username)'
       : t === 3 ? [`${c.brand || 'Card'} •••• ${(c.number || '').replace(/\D/g, '').slice(-4) || '????'}`, c.expMonth || c.expYear ? `${String(c.expMonth || '?').padStart(2, '0')}/${String(c.expYear || '??').slice(-2)}` : ''].filter(Boolean).join(' · ')
       : t === 4 ? [[d.firstName, d.lastName].filter(Boolean).join(' '), d.city || d.email].filter(Boolean).join(' · ')
@@ -1226,6 +1431,8 @@ function vaultView() {
       out.push(c.code ? secret('hash', 'Copy security code', () => c.code) : slot());
     } else if (t === 4) {
       if (d.email) out.push(act('mail', `Copy email · ${i.name}`, (b) => copy(b, d.email, false)));
+    } else if (t === 5) {
+      if (i.sshKey?.publicKey) out.push(act('copy', `Copy public key · ${i.name}`, (b) => copy(b, i.sshKey.publicKey, false)));
     } else if (i.note) {
       out.push(act('copy', `Copy note · ${i.name}`, (b) => guarded(i, () => loadItem(i).then((f) => copy(b, f.notes || '')).catch((e) => status(e.message)))));
     }
@@ -1263,14 +1470,15 @@ function vaultView() {
     // while typing, the pane follows once the typing pauses: a keystroke redraws the list, not the details too
     clearTimeout(paneTimer);
     const item = rows.find((r) => r.key === key)?.item;
-    if (typing && detail.firstChild) paneTimer = setTimeout(() => showDetail(item), 150);
-    else showDetail(item);
+    if (typing && detail.firstChild) paneTimer = setTimeout(() => showDetail(item, true), 150);
+    else showDetail(item, typing);
   };
   // The split view's detail pane: the selected item from the list's own entry, built when the selection changes (not
   // per keystroke while it stays). No decrypt: notes load when shown; a re-prompt item's secrets wait for its re-prompt.
   let detail = null, shownItem, paneTimer, typing = false;
-  const showDetail = (i) => {
+  const showDetail = (i, fromTyping = false) => {
     if (i === shownItem && detail.firstChild) return;
+    const had = !!detail.firstChild;
     shownItem = i;
     if (!i) return detail.replaceChildren(h('p', { className: 'empty' }, rows.length ? 'Select an item to see its details.' : ''));
     const k = keyOf(i), locked = !!i.reprompt && !answered.has(k), name = i.name || '(no name)';
@@ -1285,18 +1493,22 @@ function vaultView() {
       return facts.length ? h('div', { className: 'details card' }, ...facts) : h('p', { className: 'empty' }, 'Nothing saved in this item yet.');
     };
     let facts = card(i);
+    const files = h('div', { className: 'files' });
     const edited = i.rev && new Date(i.rev);
     detail.replaceChildren(...[
-      h('div', { className: 'bar dhead' }, avatar(i, true), h('h1', {}, name), h('span', { className: 'hacts' }, fillBtn, editBtn)), // Fill and Edit up at the right
+      h('div', { className: 'bar dhead' }, avatar(i, true), h('h1', {}, name), h('span', { className: 'hacts' }, fillBtn, typeOf(i) === 2 && h('button', { onclick: () => ask(() => sendView(i)) }, 'Send a copy'), editBtn)), // Fill and Edit up at the right
       multi && h('p', { className: 'muted' }, vaultTag(i.a)),
       facts,
-      edited && !isNaN(edited) && h('p', { className: 'muted edited' }, `Last edited ${shortDate(edited)}`)].filter(Boolean));
+      edited && !isNaN(edited) && h('p', { className: 'muted edited' }, `Last edited ${shortDate(edited)}`),
+      files, itemActions(i, ask, files)].filter(Boolean));
     detail.scrollTop = 0;
-    loadItem(i).then((full) => {
+    if (had && !fromTyping) fadeEl(detail, 140);
+    if (!locked) loadItem(i).then((full) => {
       if (shownItem !== i || !facts.isConnected) return;
       const next = card({ ...full, reprompt: i.reprompt });
       facts.replaceWith(next);
       facts = next;
+      if (full.raw.attachments?.length) showFiles(files, { ...full, reprompt: i.reprompt }).catch((e) => status(e.message));
     }, () => {});
   };
   // Worked out once per view, not per keystroke: this site's logins, recent items, and each item's search text.
@@ -1338,20 +1550,37 @@ function vaultView() {
     if (sentinel) more.observe(sentinel);
     return true;
   };
+  // short names, so they fit the side column; SSH only once there is a key
+  const hasSsh = vault.some((i) => i.type === 5);
+  if (kind === 5 && !hasSsh) kind = 0;
+  const kindChoices = [[0, 'All'], ...KINDS.filter(([t]) => t !== 5 || hasSsh).map(([t, label]) => [t, t === 4 ? 'IDs' : t === 5 ? 'SSH' : label])];
+  const kindBtns = kindChoices.map(([t, label]) =>
+    h('button', { className: t === kind ? 'on' : '', onclick: () => { if (kind === t) return; kind = t; kindPicked = true; selectedKey = null; syncKinds(true); draw(); remember(); q.focus(); } }, label));
+  kinds.append(...kindBtns, h('button', { className: 'morebtn', title: 'Favorites, folders, Trash, Archive and tools', onclick: () => tool('browseView') }, 'More'));
+  const inScope = (i) => !scope || scope.t === 'archived' || (scope.t === 'fav' ? !!i.fav : i.a === scope.a && (scope.t === 'folder' ? i.folder === scope.id : !!i.cols?.includes(scope.id)));
+  const scopeLine = scope && h('div', { className: 'scope' }, h('span', { title: scope.name }, scope.name),
+    h('button', { type: 'button', className: 'quiet', title: 'Show everything', ariaLabel: 'Show everything', onclick: () => ((scope = null), (selectedKey = null), vaultView()) }, icon('x', 13)));
+  const syncKinds = (anim) => {
+    let on = kindBtns[0];
+    kindBtns.forEach((b, idx) => { const isOn = kindChoices[idx][0] === kind; b.classList.toggle('on', isOn); if (isOn) on = b; });
+    glidePill(kinds, on, anim);
+  };
   const draw = () => {
-    kinds.replaceChildren(...[[0, 'All'], ...KINDS.map(([t, label]) => [t, label])].map(([t, label]) =>
-      h('button', { className: t === kind ? 'on' : '', onclick: () => ((kind = t), (kindPicked = true), (selectedKey = null), draw(), remember(), q.focus()) }, label)));
     const s = q.value.trim().toLowerCase();
-    const ofKind = kind ? vault.filter((i) => typeOf(i) === kind) : vault;
+    const pool = scope ? (scope.t === 'archived' ? archived : vault).filter(inScope) : vault;
+    const ofKind = kind ? pool.filter((i) => typeOf(i) === kind) : pool;
     const groups = [];
     if (s) {
       const hits = ofKind.filter((i) => textOf(i).includes(s));
       groups.push([`${hits.length} match${hits.length === 1 ? '' : 'es'}`, [...hits.filter((i) => hereSet.has(i)), ...hits.filter((i) => !hereSet.has(i))]]);
-    } else {
+    } else if (scope) groups.push([`${scope.name} · ${ofKind.length}`, ofKind]);
+    else {
       const site = (!kind || kind === 1) ? here : [];
       if (site.length) groups.push([`For ${siteHost}`, site]);
       if (!kind) {
-        const recent = recentAll.filter((i) => !hereSet.has(i)).slice(0, 5), shown = new Set([...site, ...recent]);
+        const favs = vault.filter((i) => i.fav && !hereSet.has(i));
+        if (favs.length) groups.push(['Favorites', favs]);
+        const recent = recentAll.filter((i) => !hereSet.has(i) && !i.fav).slice(0, 5), shown = new Set([...site, ...favs, ...recent]);
         if (recent.length) groups.push(['Recent', recent]);
         groups.push([`All items · ${vault.length}`, ofKind.filter((i) => !shown.has(i))]);
       } else groups.push([KINDS.find(([t]) => t === kind)[1], ofKind.filter((i) => !hereSet.has(i))]);
@@ -1372,36 +1601,39 @@ function vaultView() {
     list.replaceChildren();
     drawMore();
     if (!rows.length) list.append(h('p', { className: 'empty' }, s ? 'Nothing matches.'
-      : kind ? `No ${KINDS.find(([t]) => t === kind)[1].toLowerCase()} yet.` : 'No items yet. Press + to add one.'));
+      : scope?.t === 'archived' ? 'Nothing archived.' : scope ? 'Nothing here.' : kind ? `No ${KINDS.find(([t]) => t === kind)[1].toLowerCase()} yet.` : 'No items yet. Press + to add one.'));
     const keep = rows.find((r) => r.key === selectedKey);
     // this site's best login when it is listed, else (searching, or the split view, which always shows an item) the first row
-    const site = here.length && (!kind || kind === 1) && rows.find((r) => r.key === keyOf(here[0]))?.key;
+    const site = !scope && here.length && (!kind || kind === 1) && rows.find((r) => r.key === keyOf(here[0]))?.key;
     select(keep ? selectedKey : site || ((s || detail) && rows[0] ? rows[0].key : null));
   };
   const last = Math.min(...unlocked().map((a) => a.lastSync || 0));
   const ago = last ? Math.round((Date.now() - last) / 60e3) : null;
   const barBtn = (name, title, onclick, id) => h('button', { title, onclick, id }, icon(name, 17));
   const syncBtn = barBtn('sync', `Sync now (Ctrl+S)${ago == null ? '' : ` · last synced ${ago < 1 ? 'just now' : ago < 120 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`}`}`,
-    () => run(syncBtn, document.getElementById('status'), syncAll), 'sync');
+    () => (syncBtn.classList.add('spinning'), run(syncBtn, document.getElementById('status'), syncAll).finally(() => syncBtn.classList.remove('spinning'))), 'sync');
   const stillLocked = locked().length;
   const split = splitView();
   const pane = split && h('div', { className: 'pane' }, (detail = h('div', { className: 'detail' })));
   // the generator: in the split view a panel over the detail pane (the list stays), else a view of its own
   const genBtn = barBtn('dice', 'Generator', () => (split ? genPanel(pane, genBtn) : generatorView()));
-  const btns = [barBtn('plus', 'New item', () => editView(null)), genBtn, syncBtn, barBtn('lock', 'Lock all vaults', lockAll),
+  const btns = [barBtn('send', 'Send', () => sendView()), barBtn('plus', 'New item', () => editView(null)), genBtn, syncBtn, barBtn('lock', 'Lock all vaults', lockAll),
     barBtn('gear', 'Settings', settingsView), toolbar && barBtn('launch', 'Open in a new window', () => popOutApp().catch((e) => status(e.message)))].filter(Boolean);
   const search = h('header', {}, icon('search'), q), statusLine = h('p', { id: 'status', className: 'err' });
   const update = updateBanner();
+  const pendingBar = h('div', { className: 'update', id: 'pending' });
+  paintPending(pendingBar);
   const foot = (stillLocked > 0 || multi) && h('footer', {},
     h('span', {}, stillLocked > 0 && h('button', { className: 'link', onclick: unlockView }, `${stillLocked} locked`)),
     h('button', { className: 'link', onclick: accountsView }, `Vaults (${accounts.length})`));
-  if (split) render(h('div', { className: 'bar top' }, h('span', { className: 'brand' }, 'Ward'), search, ...btns), update,
-    h('div', { className: 'split' }, h('div', { className: 'side' }, kinds, list, statusLine, foot), pane));
-  else render(h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'Ward'), ...btns), update, search, kinds, list, statusLine, foot);
+  if (split) render(h('div', { className: 'bar top' }, h('span', { className: 'brand' }, 'Ward'), search, ...btns), update, pendingBar,
+    h('div', { className: 'split' }, h('div', { className: 'side' }, kinds, scopeLine, list, statusLine, foot), pane));
+  else render(h('div', { className: 'bar' }, h('span', { className: 'brand' }, 'Ward'), ...btns), update, pendingBar, search, kinds, scopeLine, list, statusLine, foot);
   // A checkout-looking page with no logins opens on Cards.
   if (!kindPicked && formPage && /checkout|payment|billing|\/pay\b|\/cart|\/order/i.test(new URL(pageUrl).pathname)
     && !here.length && vault.some((i) => typeOf(i) === 3)) kind = 3;
   kindPicked = true;
+  syncKinds(false);
   draw();
   focusOnOpen(q);
   if (restored) (restored = false, query && q.select()); // typing replaces the restored search
@@ -1738,9 +1970,16 @@ function generatorView({ type, use, back = vaultView, panel } = {}) {
     }) }, 'Fill');
     return b;
   };
+  const genTabs = [['password', 'Password'], ['passphrase', 'Passphrase'], ['username', 'Username']];
+  const tabs = h('nav', { className: 'kinds' }, ...genTabs.map(([t, l]) =>
+    h('button', { type: 'button', className: o.type === t ? 'on' : '', onclick: () => o.type !== t && set({ type: t }, true) }, l)));
+  const syncTabs = (anim) => {
+    let on = tabs.querySelector('button');
+    [...tabs.querySelectorAll('button')].forEach((b, idx) => { const isOn = genTabs[idx][0] === o.type; b.classList.toggle('on', isOn); if (isOn) on = b; });
+    glidePill(tabs, on, anim);
+  };
+  let tabsDrawn = false;
   const draw = () => {
-    const tabs = h('nav', { className: 'kinds' }, [['password', 'Password'], ['passphrase', 'Passphrase'], ['username', 'Username']]
-      .map(([t, l]) => h('button', { type: 'button', className: o.type === t ? 'on' : '', onclick: () => set({ type: t }, true) }, l)));
     const fills = panel && canFill && o.type !== 'username';
     copyBtn = h('button', { type: 'button', className: use || fills ? '' : 'primary', onclick: () => value && copy(copyBtn, value, o.type !== 'username') }, 'Copy');
     out.classList.toggle('words', o.type !== 'password'); // passphrases wrap at the separators, passwords anywhere
@@ -1757,6 +1996,8 @@ function generatorView({ type, use, back = vaultView, panel } = {}) {
           copyBtn, h('button', { type: 'button', title: 'Generate another', onclick: roll }, 'New'),
           h('button', { type: 'button', onclick: back }, use ? 'Cancel' : 'Done')), err));
     }
+    syncTabs(tabsDrawn);
+    tabsDrawn = true;
     roll();
   };
   draw();
@@ -1862,6 +2103,7 @@ function detailRows(item, { win = false, locked = false } = {}) {
         shown = !shown;
         val.textContent = shown ? v || ' ' : MASK;
         val.classList.toggle('masked', !shown);
+        fadeEl(val, 140);
         b.title = b.ariaLabel = shown ? `Hide ${label.toLowerCase()}` : `Show ${label.toLowerCase()}`;
       }, (e) => status(e.message)));
       const eye = btn('eye', `Show ${label.toLowerCase()}`, show);
@@ -1892,7 +2134,7 @@ function detailRows(item, { win = false, locked = false } = {}) {
         bw.totp(item.totp).then((x) => shown && (val.textContent = x.code.replace(/^(\d{3})(\d{3})$/, '$1 $2')), () => {});
       };
       code._tick = () => (tick(), shown && paint());
-      const eye = btn('eye', 'Show one-time code', (b) => gate(() => ((shown = !shown), paint(), (b.title = b.ariaLabel = `${shown ? 'Hide' : 'Show'} one-time code`))));
+      const eye = btn('eye', 'Show one-time code', (b) => gate(() => ((shown = !shown), paint(), fadeEl(val, 140), (b.title = b.ariaLabel = `${shown ? 'Hide' : 'Show'} one-time code`))));
       val.addEventListener('click', () => !shown && eye.click());
       rows.push(h('div', { className: 'kv' }, h('div', { className: 'info' }, h('small', {}, 'One-time code'), val), h('div', { className: 'actions' }, eye, code)));
     }
@@ -1928,16 +2170,21 @@ function detailRows(item, { win = false, locked = false } = {}) {
     row('Username', d.username);
     row('Social security number', d.ssn, { secret: true });
     row('Passport number', d.passportNumber, { secret: true });
-    row('Licence number', d.licenseNumber);
+    row('Licence number', d.licenseNumber, { secret: locked });
+  } else if (t === 5) {
+    const k = item.sshKey || {};
+    row('Private key', k.privateKey, { secret: true, load: k.privateKey ? undefined : async () => (await loadItem(item)).sshKey.privateKey });
+    row('Public key', k.publicKey, { mono: true });
+    row('Fingerprint', k.keyFingerprint, { mono: true });
   }
   for (const f of item.fields || []) {
     const label = f.name || '(no name)';
     if (f.type === 3) note(label, linkedTo(f.linkedId));
     else if (f.type === 2) note(label, f.value === 'true' ? 'On' : 'Off');
     else if (f.type === 1 && orgHidden) note(label, 'Hidden by your organization');
-    else row(label, f.value, { secret: f.type === 1 });
+    else row(label, f.value, { secret: f.type === 1 || locked });
   }
-  if (item.notes) row(t === 2 ? 'Note' : 'Notes', item.notes);
+  if (item.notes) row(t === 2 ? 'Note' : 'Notes', item.notes, { secret: locked });
   else if (item.note) row(t === 2 ? 'Note' : 'Notes', undefined, { load: async () => (await loadItem(item)).notes || '' }); // the list's entry: notes stay encrypted until shown
   return rows;
 }
@@ -1957,15 +2204,20 @@ function itemView(item, opts = {}) {
   const fillBtn = opts.fill && h('button', { className: 'primary', onclick: opts.fill }, 'Fill');
   const editBtn = !readOnly && h('button', { title: `Edit · ${item.name || '(no name)'}`, onclick: () => editView(item, self) }, 'Edit');
   const name = item.name || '(no name)';
-  const hacts = h('span', { className: 'hacts' }, fillBtn, editBtn); // up at the right of the title
+  const hacts = h('span', { className: 'hacts' }, fillBtn, !win && typeOf(item) === 2 && h('button', { onclick: () => sendView(item) }, 'Send a copy'), editBtn); // up at the right of the title
   const head = win ? promptHead(name) : [h('div', { className: 'bar' }, title(name), hacts)];
   if (win) head[0].append(hacts);
+  const files = h('div', { className: 'files' });
   if (win) (document.title = `${name} · Ward`), (popped.head = head[0]); // the title names it in the window switcher
+  if (!win && !splitView()) viewSlide = 1;
   render(...head,
     (accounts.length > 1 || readOnly) && h('p', { className: 'muted' }, accounts.length > 1 && vaultTag(item.a), readOnly && (accounts.length > 1 ? ' · read-only' : 'Read-only')),
     rows.length ? h('div', { className: 'details' }, ...rows) : h('p', { className: 'empty' }, 'Nothing saved in this item yet.'),
-    h('div', { className: 'inline' }, h('button', { onclick: vaultView }, win ? 'Close' : 'Back')),
+    !win && files,
+    !win && itemActions(item, undefined, files),
+    h('div', { className: 'inline' }, h('button', { onclick: () => { if (!win && !splitView()) viewSlide = -1; vaultView(); } }, win ? 'Close' : 'Back')),
     h('p', { id: 'status', className: 'err' }));
+  if (!win && item.raw?.attachments?.length) showFiles(files, item).catch((e) => status(e.message));
   (fillBtn || editBtn || app.querySelector('button'))?.focus();
 }
 
@@ -1992,7 +2244,7 @@ async function qrWindow() {
 // the setup link Ward already found on the page (the save bar's Review save), put in as is.
 function editView(item, back = vaultView, draft = null, scanNow = false) {
   if (mode === 'save') return closeSave();
-  const t = item ? typeOf(item) : draft?.type || kind || 1;
+  const t = item ? typeOf(item) : draft?.type || (kind !== ARCHIVED && kind) || 1;
   if (t !== 1) return otherEditView(item, t, null, back, draft);
   let persist = () => {};
   const name = h('input', { value: draft ? draft.name || '' : item ? item.name : host || '', required: true });
@@ -2022,7 +2274,7 @@ function editView(item, back = vaultView, draft = null, scanNow = false) {
   });
   // second click confirms; the item goes to the server's trash
   const del = h('button', {
-    type: 'button', className: 'danger', title: 'Move to the trash (restore it from the Bitwarden web vault)',
+    type: 'button', className: 'danger', title: 'Move to Trash (restore it from More > Trash)',
     onclick: () => (del.textContent === 'Sure?' ? run(del, err, () => deleteItem(item)) : (del.textContent = 'Sure?')),
   }, 'Delete');
   const form = h('form', {
@@ -2116,6 +2368,31 @@ function otherEditView(item, t, prefill, back = vaultView, draft = null) {
       pair(field('Passport number', f.passportNumber), field('Licence number', f.licenseNumber))];
     snap = () => ({ identity: Object.fromEntries(bw.IDENTITY_FIELDS.map((k) => [k, f[k].value])) });
     read = () => ({ identity: Object.fromEntries(bw.IDENTITY_FIELDS.map((k) => [k, f[k].value.trim()])) });
+  } else if (t === 5) {
+    const k = draft?.sshKey || item?.sshKey || {}, stored = item?.sshKey;
+    const priv = h('textarea', { rows: 6, value: k.privateKey || '', className: 'secret', spellcheck: false, autocomplete: 'off', placeholder: '-----BEGIN OPENSSH PRIVATE KEY-----' });
+    const pub = input(k.publicKey, { readOnly: true }), print = input(k.keyFingerprint, { readOnly: true });
+    const keyErr = h('p', { className: 'err' });
+    const fill = (next) => ((pub.value = next.publicKey || ''), (print.value = next.keyFingerprint || ''), (keyErr.textContent = ''));
+    priv.oninput = () => {
+      if (stored && priv.value === stored.privateKey) return fill(stored);
+      fill({});
+      const text = priv.value;
+      if (text.trim()) import('./ssh-key.js').then((m) => m.parseSshKey(text)).then((next) => priv.value === text && (fill(next), persist()), (e) => priv.value === text && (keyErr.textContent = e.message));
+    };
+    const show = h('button', { type: 'button', onclick: () => priv.classList.toggle('secret') }, 'Show');
+    const make = h('button', { type: 'button', onclick: () => run(make, keyErr, async () => {
+      const next = await (await import('./ssh-key.js')).generateSshKey(name.value.trim());
+      priv.value = next.privateKey;
+      fill(next);
+      persist();
+    }) }, 'Generate Ed25519 key');
+    fields = [field('Private key', priv), h('div', { className: 'inline' }, make, show), keyErr, field('Public key', pub), field('Fingerprint', print)];
+    snap = () => ({ sshKey: { privateKey: priv.value, publicKey: pub.value, keyFingerprint: print.value } });
+    read = () => {
+      if (!priv.value.trim() || !pub.value) throw new Error('Generate a key or paste an OpenSSH private key');
+      return snap();
+    };
   } else (snap = read = () => ({}));
   const custom = fieldsEditor(draft && Array.isArray(draft.fields) ? draft.fields : item?.fields, item?.viewPassword === false, t, () => persist());
   const target = !item && unlocked().length > 1 && h('select', {}, unlocked().map((a) => h('option', { value: a.id, selected: draft?.a === a.id }, a.label)));
@@ -2127,7 +2404,7 @@ function otherEditView(item, t, prefill, back = vaultView, draft = null) {
     name: name.value, notes: notes.value, ...snap(), fields: custom.raw(),
   });
   const del = h('button', {
-    type: 'button', className: 'danger', title: 'Move to the trash (restore it from the Bitwarden web vault)',
+    type: 'button', className: 'danger', title: 'Move to Trash (restore it from More > Trash)',
     onclick: () => (del.textContent === 'Sure?' ? run(del, err, () => deleteItem(item)) : (del.textContent = 'Sure?')),
   }, 'Delete');
   const form = h('form', {
@@ -2152,7 +2429,7 @@ function otherEditView(item, t, prefill, back = vaultView, draft = null) {
   },
     target && field('Vault', target), field('Name', name), ...fields, custom.el, field(t === 2 ? 'Note' : 'Notes', notes),
     h('div', { className: 'inline' }, btn, h('button', { type: 'button', onclick: () => (clearDraft(), back()) }, 'Cancel'), item && !readOnly && del), err);
-  const noun = { 2: 'secure note', 3: 'card', 4: 'identity' }[t];
+  const noun = { 2: 'secure note', 3: 'card', 4: 'identity', 5: 'SSH key' }[t];
   const heading = h('div', { className: 'bar' }, title(`${item ? 'Edit' : 'Add'} ${noun}`),
     toolbar && h('button', { type: 'button', title: 'Open in a new window', ariaLabel: 'Open in a new window',
       onclick: () => popOutApp(420, 580, persist).catch((e) => (err.textContent = e.message)) }, icon('launch', 17)));
@@ -2488,7 +2765,7 @@ async function fitWindow(max = screen.availHeight) {
 // A page's windows stay fitted: a view that changes after it shows (an error line, a list filling in) refits.
 if (['save', 'pk', 'touch', 'qr'].includes(mode)) new ResizeObserver(() => app.firstChild && fitWindow()).observe(document.body);
 
-// ponytail: user verification is the unlocked vault plus this click; there is no extra master password prompt.
+// User verification is the unlocked vault plus this click; a re-prompt login also asks for the master password.
 function passkeyView() {
   const { kind, rpId, origin, options: o } = pk;
   const err = h('p', { className: 'err' });
@@ -2515,23 +2792,26 @@ function passkeyView() {
       locked().length && h('button', { className: 'link', onclick: unlockView }, `${locked().length} locked`)),
     rows.length && h('div', { className: 'list' }, rows), promptActions(primary, cancel, device), err));
 
+  // a re-prompt login asks for the master password before its passkey is used or one is added to it
+  const confirmed = (i, fn) => guarded(i, async () => pk && fn());
   if (kind === 'get') {
     const allow = ids(o.allowCredentials);
     // a non-empty allow list stays a restriction even when all its entries are of an unknown type
     const rows = mine.filter((m) => !o.allowCredentials?.length || allow.has(m.id)).map(({ i, p }) =>
       choice(i, p.userName || i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-        action('Sign in', true, async () => {
+        action('Sign in', true, () => confirmed(i, async () => {
           const result = await bw.passkeyGet(p, o, origin);
           if (!await authorized(i.a)) return answer(CANCEL);
           await markUsed(i);
           answer({ result });
-        })));
+        }))));
     return show(`Sign in to ${rpId}`, rows.length ? 'With a passkey from Ward:' : `Ward has no passkey for ${rpId}.`, rows);
   }
 
   const exclude = ids(o.excludeCredentials);
   // no auto-answer: the user may still want to add a security key next to it
-  if (mine.some((m) => exclude.has(m.id))) return show(`Save a passkey for ${rpId}`, 'This site\'s passkey is already in Ward.', []);
+  const has = (p) => { try { return exclude.has(bw.b64u(bw.credIdBytes(p.credentialId))); } catch { return false; } };
+  if (mine.some((m) => exclude.has(m.id)) || archived.some((i) => (i.passkeys || []).some(has))) return show(`Save a passkey for ${rpId}`, 'This site\'s passkey is already in Ward.', []);
   const save = async (a, item) => {
     if (!a || !await authorized(a)) return answer(CANCEL);
     const { passkey, result } = await bw.passkeyCreate(o, origin, rpId);
@@ -2544,9 +2824,9 @@ function passkeyView() {
     answer({ result });
   };
   // existing logins for the site that have no passkey yet
-      const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
+  const rows = vault.filter((i) => bw.matches(i, pageUrl, equiv.get(i.a)) && !i.passkeys).map((i) =>
     choice(i, i.username || '(no username)', `${i.name}${multi ? ` · ${acct(i.a)?.label}` : ''}`,
-      action('Save here', false, async () => save(acct(i.a), await loadItem(i)))));
+      action('Save here', false, () => confirmed(i, async () => save(acct(i.a), await loadItem(i))))));
   const target = multi && h('select', { title: 'Vault' }, unlocked().map((a) => h('option', { value: a.id }, a.label)));
   const create = action('Save as new login', true, () => save(target ? acct(target.value) : unlocked()[0]));
   show(`Save a passkey for ${rpId}`, `For ${o.user.name || 'this account'}${rows.length ? ', in a new login or one you have:' : '.'}`, rows, [create, target]);

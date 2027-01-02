@@ -140,6 +140,7 @@
   goes to the save bar ("Ward found a two-step setup code to save."). Review save opens the login's edit form (`#qr=`)
   with the link in the TOTP field, for the login its label names, else one without a code, else the site's first;
   nothing is saved until Save. A code the login already holds is not offered. No new permission; per-page cost ~490 bytes.
+- Encrypted text and file Sends, editable secure note copies, view and lifetime limits, passwords and revocation (0.26.0).
 - Pass WebAuthn PRF requests straight to the browser and skip `data-ward-ignore` fields (0.25.6): `navigator.credentials`
   calls requesting the `prf` extension go directly to the platform authenticator without Ward intercepting them, and
   inputs marked `data-ward-ignore` get no in-page menu, hint or save offer.
@@ -166,6 +167,18 @@
   also fixes 0.23.5's reopen, which never ran in a real browser: the field's `focusout` as the window lost the focus
   made menu.js forget it. A new login is saved from the save bar in one click (one vault, open) under the menu's click
   checks; the password stays in the extension. Per-page scripts did not grow.
+- Pure-JS iOS/Safari shared UI & polish (0.28.0): ported the shared iPhone/Safari web UI (`apple/Page/`, built by
+  `apple/shared.mjs` into `dist/shared/`) cleanly onto pure JavaScript with zero WASM/Blood; added Send-only SignalR
+  skip (Types 12–14) in `sync.js`; polished the iPhone web UI (icon-only Back/Lock/Send/Show controls, matching filter
+  pills for All/Logins/Notes/Cards/IDs, roomier phone rows and typography, split-only selection highlight, copy
+  checkmark morph + light haptic, empty-state Clear search / New login actions, live TOTP with SVG countdown ring and
+  Build 8 fallback); and added subtle GPU-composited motion across both the browser extension and iPhone web UI
+  (single-pane slide in/out, split detail crossfade, gliding filter pill, checkmark morph, password reveal fade,
+  spinning Sync icon, subtle press scale; instant lock and non-animated search typing; respects `prefers-reduced-motion`).
+- Archive (0.29.0): Bitwarden's per-user `archivedDate`. Archive and Unarchive from an item's details (extension and
+  iPhone), an Archived chip to browse and search them, excluded from every list, match, menu, passkey sign-in, iOS
+  AutoFill and the Safari picker. An edit sends `archivedDate` back (Vaultwarden unarchives on a PUT without it), and
+  the decrypt cache re-reads it because archiving doesn't move `revisionDate`. Read-only shared items can be archived.
 - PIN unlock (0.24.0): Settings > Locking > Unlock with PIN wraps each open vault's 64-byte user key with AES-256-GCM
   (AAD = account ID) under a key derived from any non-empty PIN + random 32-byte salt (`pin.js`). Default mode
   ("Require master password on browser restart" ON) uses PBKDF2-SHA256 (600,000 iterations) in memory-only session
@@ -206,12 +219,25 @@
   Never on page load, never for a login that asks for the master password. Settings > Autofill "Sign in automatically
   after filling" (on by default, as 1Password ships it) with a per-site off list and a "Don't sign in automatically on
   <site>" button for the current page. `scripts/e2e-signin.mjs` checks the form rules in Chromium.
+- Parity wave (0.30.0, extension): Trash (restore, delete forever), folders, favorites, collections, SSH keys, clone,
+  bulk actions, attachments, Bitwarden JSON/CSV import and export, vault health, Send editing and an offline edit queue
+  with a conflict screen. All in modules loaded when opened. Not included: SSO, organization policies and admin,
+  Emergency Access, Duo two-step, encrypted export. The queue is sent while Ward is open, not from the background.
+- Security fixes adapted from pull requests 27-32 by bobberb (0.30.1, iOS build 14): only web addresses match web pages,
+  PIN attempts are counted before they are checked, re-prompt items stay masked in the detail pane and their drafts ask
+  first, passkey options are bounded, a removed vault leaves no offline queue, blocked sites cover iOS passkeys, and iOS
+  attachment downloads stay on the vault server. Search stays on screen on a closed, upright iPhone Duo
+- A re-prompt login asks for the master password before its passkey is used or one is added to it; a login box embedded
+  in another site is filled but never signed in by Ward; PIN setup suggests 6 or more characters, any length works (0.30.2)
+- Fixes from a security scan (docs/security-review.md, "Scanner pass"): discarding an offline edit while it is sent no longer
+  drops another one, nothing of the page's can cover the passkey pill or the menu, off-screen card and address fields stay
+  empty (0.30.3); on the iPhone, background syncs no longer hold off the lock and signing in again keeps the PIN
+
 ## Next
 1. Touch ID works on macOS (Vivaldi, WebAuthn PRF). Polish: cover vaults unlocked later, and name the button for the
    platform ("Windows Hello" on Windows). Try Windows Hello
    (Windows 11 25H2 and Chrome 147 or newer are needed for PRF).
-2. Offline edit queue (edits made offline are sent on reconnect; the server's `lastKnownRevisionDate` refuses
-   conflicts).
+2. Send the offline edit queue from the service worker too, without waiting for Ward to be opened.
 3. Security review leftovers: M4 (server-controlled equivalent domains and match types), L2, L4, L5, M6
    (replace Never lock with Touch ID).
 4. Cards and identities: card fill in more payment providers' frames as they turn up; Ward's in-page menu

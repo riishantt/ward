@@ -21,6 +21,30 @@ git clone https://github.com/Brandon168/ward.git ~/ward   # or: cd ~/ward && git
 
 After `git pull`, click the reload arrow on Ward's card in `vivaldi://extensions`.
 
+## Send
+
+With a fresh loopback Vaultwarden 1.37.5 (`DOMAIN=http://127.0.0.1:<port>`, `SENDS_ALLOWED=true`) and a free TLS port, run
+`SERVER=http://127.0.0.1:<port> FRONT_PORT=<tls-port> node scripts/e2e-send.mjs`.
+The Chromium extension uses synthetic data. A separate Node recipient opens the copied fragments.
+Check `preview/ward-send.html` in both themes.
+
+- Open Send from the paper plane. Switch unlocked vaults and check each list separately.
+  With a protected note, check the master password prompt before **Send a copy**. Change the copy and cancel.
+- Create text with a password and one view, then a file. Check that only **Copy link** writes
+  the clipboard. Check the view count on reopening and confirm revocation.
+- Lock from another window during creation. The draft must disappear without showing or copying a link.
+  If interrupted after the server accepts a request, check the list and revoke any incomplete Send.
+
+## Vault screens (More, item actions, offline edits)
+
+With a throwaway Vaultwarden and a free TLS port:
+`SERVER=http://127.0.0.1:<port> FRONT_PORT=<tls-port> node scripts/e2e-vault.mjs`. It drives the real popup and checks
+the server with Ward's crypto: favorite, folders, collections, Move, Clone, bulk Trash (with the re-prompt), restore,
+delete forever, a generated SSH key, an attachment round trip, export (wrong password first), import, vault health,
+offline edit, conflict and offline delete. `node scripts/test-standalone-modules.mjs` covers the parsers, crypto and
+queue rules offline. Check the `preview/ward-{more,folders,trash,select,move,health,import,export,ssh,ssh-new,pending,
+archived}.html` views in both themes. Never try delete forever or import on a real vault.
+
 ## Checklist
 
 1. **Log in**: server `https://vault.example.com`. An `http://` address must be refused.
@@ -268,6 +292,10 @@ After `git pull`, click the reload arrow on Ward's card in `vivaldi://extensions
   Esc on the pill (a virtual authenticator), that a page restyling the pill gets Ward's window instead,
   and fills an address and a card from the menu on a Skipify-like billing form; a blocked site and the menus switched
   off get no menu (it checks which page scripts Chromium has registered).
+- Archive (0.29.0): `node test.mjs` checks that the service worker offers and fills no archived login; with
+  `--integration` it archives and unarchives against Vaultwarden, checks that a cached entry picks up the change and
+  that an edit keeps the item archived. `apple/test.sh` covers the same for the app session, AutoFill identities and
+  the picker.
 - Extension-internal peek bridge (0.25.1): `node test.mjs` checks that `wardPeekStatus`, `wardPeekMatches` and
   `wardPeekFill` reject web/content-script senders, never return secrets, honour `reprompt` and blocked sites, enforce
   the tab URL match guard, and invoke `fillTab`.
@@ -275,6 +303,21 @@ After `git pull`, click the reload arrow on Ward's card in `vivaldi://extensions
   dialog (a modal `<dialog>`, in the browser's top layer) and a row fills without closing it; Esc on the dialog leaves
   no menu behind. The menu, save bar and passkey pill show as popovers inside the nearest modal dialog, open popover or
   fullscreen element (inpage.js `onTop`), and move out when it closes; a page that hides one closes it.
+
+## iPhone app
+
+`apple/test.sh` (on a Mac) covers the session, vault rules, offline queue, PIN, health, import/export and the native
+view model against stand-ins. The screens need a simulator or a phone, with a throwaway account:
+
+1. Sign in, a wrong password, two-step (authenticator, email, security key on a phone).
+2. List, chips (Favorites, Folders, Archived, Trash), search; every item type's detail and edit.
+3. New item, generator, Send, Select (archive, trash, folder, favorite), restore and delete permanently.
+4. Settings: PIN, lock timeout, blocked sites, default match, folders, import and export, Waiting changes.
+5. Add a second account, switch, sign out of one. Offline: edit twice, reconnect, check Waiting changes.
+6. Foldable poses (closed and open, portrait and landscape), light and dark, Reduce Motion.
+7. On a real phone: Face ID, AutoFill and passkeys, the Safari extension, the camera for a one-time code.
+
+The app has no signed page updates any more: every change needs a new build.
 
 ## What's not there yet
 

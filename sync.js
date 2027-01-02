@@ -8,7 +8,7 @@ import { withStateLock } from './coord.js';
 
 export const SYNC_EVERY_MIN = 5;
 export const strip = ({ raw, key, notes, fields, history, ...listFields }) =>
-  ({ ...listFields, ...(notes ? { note: true } : {}), ...(raw?.edit === false ? { ro: true } : {}) });
+  ({ ...listFields, ...(listFields.sshKey && { sshKey: { ...listFields.sshKey, privateKey: undefined } }), ...(notes ? { note: true } : {}), ...(raw?.edit === false ? { ro: true } : {}) });
 
 // The account's on-disk sync data (raw encrypted ciphers, profile keys, equivalent domains). Shared with popup.js.
 export async function storeSync(local, accountId, sync) {
@@ -24,7 +24,10 @@ export async function storeSync(local, accountId, sync) {
   const eq = { v: bw.DOMAINS_VERSION, groups: raw.filter(Array.isArray).map((g) => g.map((x) => bw.domainOf(x)).filter(Boolean)) };
   // only what decrypting needs; the rest of the profile (hint, names, security stamp) stays off disk
   const profile = { privateKey: sync.profile.privateKey, organizations: (sync.profile.organizations || []).map(({ id, key }) => ({ id, key })) };
-  await local.set({ [`${p}profile`]: profile, [`${p}ids`]: ids, [`${p}eq`]: eq, ...Object.fromEntries(sync.ciphers.map((c) => [`${p}c:${c.id}`, c])) });
+  // folder and collection names stay encrypted; the Browse view decrypts them when it opens
+  const folders = (sync.folders || []).map(({ id, name }) => ({ id, name }));
+  const collections = (sync.collections || []).map(({ id, name, organizationId, readOnly }) => ({ id, name, organizationId, readOnly }));
+  await local.set({ [`${p}profile`]: profile, [`${p}ids`]: ids, [`${p}eq`]: eq, [`${p}folders`]: folders, [`${p}collections`]: collections, ...Object.fromEntries(sync.ciphers.map((c) => [`${p}c:${c.id}`, c])) });
 }
 
 // One refresh at a time per account, from the latest stored tokens, so two contexts never spend the same
@@ -79,7 +82,57 @@ export async function syncOpenVault(local, session, accountId, { force = false }
 
 // --- live updates: Vaultwarden's SignalR hub (MessagePack protocol) --------------------------------------------
 // Frames are varint-length-prefixed MessagePack arrays; element 0 is the message type: 1 invocation (a change),
-// 6 ping, 7 close. Only invocations matter, so no full MessagePack decoder is needed.
+// 6 ping, 7 close. Sends aren't part of /sync, so Send-only ReceiveMessage updates (Types 12-14) are skipped;
+// anything ambiguous still triggers a sync.
+const mpText = new TextDecoder();
+const MP_MAX_DEPTH = 32;
+function mpRead(b, pos, end, depth = 0) {
+  if (pos >= end || depth >= MP_MAX_DEPTH) return null;
+  const t = b[pos++];
+  if (t <= 0x7f) return { v: t, pos };
+  if (t >= 0x80 && t <= 0x8f) return mpMap(b, pos, end, t & 0x0f, depth + 1);
+  if (t >= 0x90 && t <= 0x9f) return mpArr(b, pos, end, t & 0x0f, depth + 1);
+  if (t >= 0xa0 && t <= 0xbf) return mpStr(b, pos, end, t & 0x1f);
+  if (t === 0xc0) return { v: null, pos };
+  if (t === 0xc2 || t === 0xc3) return { v: t === 0xc3, pos };
+  if (t === 0xcc) return pos + 1 <= end ? { v: b[pos], pos: pos + 1 } : null;
+  if (t === 0xcd) return pos + 2 <= end ? { v: (b[pos] << 8) | b[pos + 1], pos: pos + 2 } : null;
+  if (t === 0xce) return pos + 4 <= end ? { v: new DataView(b.buffer, b.byteOffset + pos, 4).getUint32(0), pos: pos + 4 } : null;
+  if (t === 0xd4) return pos + 2 <= end ? { v: undefined, pos: pos + 2 } : null;
+  if (t === 0xd5) return pos + 3 <= end ? { v: undefined, pos: pos + 3 } : null;
+  if (t === 0xd6) return pos + 5 <= end ? { v: undefined, pos: pos + 5 } : null;
+  if (t === 0xd7) return pos + 9 <= end ? { v: undefined, pos: pos + 9 } : null;
+  if (t === 0xd8) return pos + 17 <= end ? { v: undefined, pos: pos + 17 } : null;
+  if (t === 0xd9) return pos + 1 <= end ? mpStr(b, pos + 1, end, b[pos]) : null;
+  if (t === 0xda) return pos + 2 <= end ? mpStr(b, pos + 2, end, (b[pos] << 8) | b[pos + 1]) : null;
+  if (t === 0xdc) return pos + 2 <= end ? mpArr(b, pos + 2, end, (b[pos] << 8) | b[pos + 1], depth + 1) : null;
+  if (t === 0xde) return pos + 2 <= end ? mpMap(b, pos + 2, end, (b[pos] << 8) | b[pos + 1], depth + 1) : null;
+  return null;
+}
+function mpStr(b, pos, end, n) {
+  return pos + n <= end ? { v: mpText.decode(b.subarray(pos, pos + n)), pos: pos + n } : null;
+}
+function mpArr(b, pos, end, n, depth) {
+  const out = [];
+  for (let i = 0; i < n; i++) { const r = mpRead(b, pos, end, depth); if (!r) return null; out.push(r.v); pos = r.pos; }
+  return { v: out, pos };
+}
+function mpMap(b, pos, end, n, depth) {
+  const out = Object.create(null);
+  for (let i = 0; i < n; i++) {
+    const k = mpRead(b, pos, end, depth); if (!k) return null;
+    const v = mpRead(b, k.pos, end, depth); if (!v) return null;
+    if (typeof k.v === 'string') out[k.v] = v.v;
+    pos = v.pos;
+  }
+  return { v: out, pos };
+}
+function isSendOnly(b, start, end) {
+  const r = mpRead(b, start, end);
+  if (!r || r.pos !== end || !Array.isArray(r.v) || r.v.length !== 5 || r.v[0] !== 1 || r.v[3] !== 'ReceiveMessage') return false;
+  const args = r.v[4];
+  return Array.isArray(args) && args.length > 0 && args.every((a) => a && typeof a === 'object' && a.Type >= 12 && a.Type <= 14);
+}
 export function hasInvocation(buf) {
   const b = new Uint8Array(buf);
   for (let i = 0; i < b.length;) {
@@ -90,7 +143,7 @@ export function hasInvocation(buf) {
       len += (byte & 0x7f) * 2 ** (7 * n++); // arithmetic, not bit shifts: no sign wrap at 2^31
     } while (byte & 0x80);
     if (len < 1 || len > b.length - i) return false; // every frame must fit in what was received
-    if (len >= 2 && (b[i] & 0xf0) === 0x90 && b[i + 1] === 1) return true;
+    if (len >= 2 && (b[i] & 0xf0) === 0x90 && b[i + 1] === 1 && !isSendOnly(b, i, i + len)) return true;
     i += len;
   }
   return false;

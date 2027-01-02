@@ -109,12 +109,14 @@ export async function decrypt(s, key) {
 }
 const decStr = async (s, key) => (s ? td.decode(await decrypt(s, key)) : '');
 
-export async function encrypt(data, key) {
+export async function encrypt(data, key, binary = false) {
   if (typeof data === 'string') data = te.encode(data);
   const iv = crypto.getRandomValues(new Uint8Array(16));
   const [aes, hmacKey] = await cryptoKeys(key);
   const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-CBC', iv }, aes, data));
-  return `2.${b64(iv)}|${b64(ct)}|${b64(await subtle.sign('HMAC', hmacKey, concat(iv, ct)))}`;
+  const mac = await subtle.sign('HMAC', hmacKey, concat(iv, ct));
+  if (binary) return new Blob([new Uint8Array([2]), iv, mac, ct], { type: 'application/octet-stream' });
+  return `2.${b64(iv)}|${b64(ct)}|${b64(mac)}`;
 }
 
 async function rsaDecrypt(s, pkcs8) {
@@ -126,7 +128,7 @@ async function rsaDecrypt(s, pkcs8) {
 // --- API ----------------------------------------------------------------
 
 async function post(url, body, headers = {}) {
-  const r = await fetch(url, { method: 'POST', headers: { ...CLIENT, ...headers }, body });
+  const r = await fetch(url, { redirect: 'error', credentials: 'omit', cache: 'no-store', method: 'POST', headers: { ...CLIENT, ...headers }, body });
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 
@@ -215,6 +217,7 @@ export async function refresh(server, refreshToken) {
 export async function api(s, path, method = 'GET', body) {
   if (Date.now() > s.tokens.expires - 60e3) await s.onTokens?.((s.tokens = await refresh(s.server, s.tokens.refresh)));
   const r = await fetch(urls(s.server).api + path, {
+    redirect: 'error', credentials: 'omit', cache: 'no-store',
     method, body: body && JSON.stringify(body),
     headers: { ...CLIENT, Authorization: `Bearer ${s.tokens.access}`, ...(body && { 'Content-Type': 'application/json' }) },
   });
@@ -225,10 +228,14 @@ export async function api(s, path, method = 'GET', body) {
 
 // --- vault --------------------------------------------------------------
 
-// Item types as in Bitwarden: 1 login, 2 secure note, 3 card, 4 identity (Ward shows all four).
+// Item types as in Bitwarden: 1 login, 2 secure note, 3 card, 4 identity, 5 SSH key.
 export const CARD_FIELDS = ['cardholderName', 'brand', 'number', 'expMonth', 'expYear', 'code'];
 export const IDENTITY_FIELDS = ['title', 'firstName', 'middleName', 'lastName', 'address1', 'address2', 'address3', 'city', 'state',
   'postalCode', 'country', 'company', 'email', 'phone', 'ssn', 'username', 'passportNumber', 'licenseNumber'];
+export const SSH_FIELDS = ['privateKey', 'publicKey', 'keyFingerprint'];
+// Per user and per share, so they can change without moving revisionDate: list entries re-read them on every sync.
+const placed = (c) => ({ archivedDate: c.archivedDate || undefined, fav: c.favorite || undefined, folder: c.folderId || undefined,
+  cols: c.collectionIds?.length ? c.collectionIds : undefined, org: c.organizationId || undefined });
 const nonEmpty = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== '' && v != null));
 // Brand from the card number's prefix, with Bitwarden's brand names.
 export function cardBrand(number) {
@@ -249,23 +256,31 @@ const collator = { compare: (a, b) => (collatorObj ||= new Intl.Collator()).comp
 // Custom fields (Bitwarden's text 0, hidden 1, checkbox 2 and linked 3 fields), as { type, name, value, linkedId? }.
 const decFields = (c, key) => (c.fields?.length ? Promise.all(c.fields.map(async (f) => ({ type: f.type ?? 0,
   name: await decStr(f.name, key), value: await decStr(f.value, key), ...(f.linkedId != null && { linkedId: f.linkedId }) }))) : undefined);
+export async function organizationKeys(profile, userKey) {
+  const priv = profile.privateKey && (await decrypt(profile.privateKey, userKey)), keys = {};
+  for (const o of profile.organizations || []) if (o.key) keys[o.id] = await rsaDecrypt(o.key, priv);
+  return keys;
+}
 // prev: Map of id -> earlier result; entries whose revisionDate is unchanged are reused instead of decrypted again.
 // full: also decrypt custom fields (an item opened in the popup; the list never needs them, so a sync skips them).
 export async function decryptVault(sync, userKey, prev, full) {
-  const priv = sync.profile.privateKey && (await decrypt(sync.profile.privateKey, userKey));
-  const orgKeys = {};
-  for (const o of sync.profile.organizations || []) if (o.key) orgKeys[o.id] = await rsaDecrypt(o.key, priv);
-  const out = await Promise.all(sync.ciphers.filter((c) => [1, 2, 3, 4].includes(c.type) && !c.deletedDate).map(async (c) => {
-    if (prev?.get(c.id)?.rev === c.revisionDate) return withDomains(prev.get(c.id));
+  const orgKeys = await organizationKeys(sync.profile, userKey);
+  const out = await Promise.all(sync.ciphers.filter((c) => [1, 2, 3, 4, 5].includes(c.type) && !c.deletedDate).map(async (c) => {
+    // Archive, favorite and folder are per user (Vaultwarden keeps them apart from the cipher).
+    const where = placed(c), old = prev?.get(c.id);
+    if (old?.rev === c.revisionDate) return withDomains(Object.entries(where).every(([k, v]) => String(old[k]) === String(v)) ? old
+      : { ...old, ...where, ...(old.raw && { raw: c }) });
     try {
       const key = c.key ? await decrypt(c.key, orgKeys[c.organizationId] || userKey) : orgKeys[c.organizationId] || userKey;
       if (c.type !== 1) { // Ward: secure notes, cards, identities. uris: [] keeps them out of every site match.
         const [name, notes] = await Promise.all([c.name, c.notes].map((x) => decStr(x, key)));
         const base = { id: c.id, rev: c.revisionDate, type: c.type, raw: c, key, name, notes, uris: [],
-          reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined, fields: full ? await decFields(c, key) : undefined };
+          ...where, reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined, fields: full ? await decFields(c, key) : undefined };
         const dec = async (obj, fields) => nonEmpty(Object.fromEntries(await Promise.all(fields.map(async (k) => [k, await decStr(obj?.[k], key)]))));
         if (c.type === 3) return { ...base, card: await dec(c.card, CARD_FIELDS) };
         if (c.type === 4) return { ...base, identity: await dec(c.identity, IDENTITY_FIELDS) };
+        // the private key is decrypted only when the item is opened: list entries never hold it
+        if (c.type === 5) return { ...base, sshKey: await dec(c.sshKey, full ? SSH_FIELDS : SSH_FIELDS.slice(1)) };
         return base;
       }
       const l = c.login || {};
@@ -274,12 +289,12 @@ export async function decryptVault(sync, userKey, prev, full) {
       const passkeys = l.fido2Credentials?.length ? await Promise.all(l.fido2Credentials.map(async (f) =>
         ({ ...Object.fromEntries(await Promise.all(PASSKEY_FIELDS.map(async (k) => [k, await decStr(f[k], key)]))),
           creationDate: typeof f.creationDate === 'string' ? f.creationDate : undefined }))) : undefined; // plain text in the cipher; the details show it
-      const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => u.match) : undefined; // per-URI match type, when any is set
+      const m = l.uris?.some((u) => u.match != null) ? l.uris.map((u) => (u.match == null || MATCH_TYPES[u.match] ? u.match : 5)) : undefined; // per-URI match type, when any is set
       // full: the password history too (old passwords, newest first), for the details
       const history = full && c.passwordHistory?.length ? await Promise.all(c.passwordHistory.map(async (p) =>
         ({ password: await decStr(p.password, key), at: typeof p.lastUsedDate === 'string' ? p.lastUsedDate : undefined }))) : undefined;
       return withDomains({ id: c.id, rev: c.revisionDate, raw: c, key, name, notes, username, password, totp, uris, m, passkeys, history,
-        fields: full ? await decFields(c, key) : undefined, reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined }); // undefined keeps the cached JSON small
+        fields: full ? await decFields(c, key) : undefined, ...where, reprompt: c.reprompt === 1 || undefined, viewPassword: c.viewPassword === false ? false : undefined }); // undefined keeps the cached JSON small
     } catch (e) {
       console.warn('Skipping undecryptable item', c.id, e);
     }
@@ -304,7 +319,7 @@ async function encFields(c, v, key) {
   }));
   c.fields = out.length ? out : null;
 }
-// Ward: notes, cards and identities. v: { type, name, notes, card?, identity?, fields? }; fields this client doesn't
+// Ward: notes, cards, identities and SSH keys. v: { type, name, notes, card?, identity?, sshKey?, fields? }; fields this client doesn't
 // show (attachments, password history) are sent back untouched, as for logins.
 async function saveOther(s, userKey, item, v, type) {
   if (item?.raw?.edit === false) throw new Error('This item is read-only');
@@ -318,6 +333,7 @@ async function saveOther(s, userKey, item, v, type) {
   if (type === 2) c.secureNote = { type: 0, ...(c.secureNote || {}) };
   if (type === 3) c.card = await enc(CARD_FIELDS, { ...v.card, brand: v.card?.brand || cardBrand(v.card?.number) }, c.card);
   if (type === 4) c.identity = await enc(IDENTITY_FIELDS, v.identity, c.identity);
+  if (type === 5) c.sshKey = await enc(SSH_FIELDS, v.sshKey, c.sshKey);
   await encFields(c, v, key);
   return send(s, item, c);
 }
@@ -332,7 +348,7 @@ async function send(s, item, c) {
 
 export async function saveCipher(s, userKey, item, v) {
   const type = item?.raw?.type ?? v?.type ?? 1;
-  if ([2, 3, 4].includes(type)) return saveOther(s, userKey, item, v, type);
+  if ([2, 3, 4, 5].includes(type)) return saveOther(s, userKey, item, v, type);
   if (item?.raw?.edit === false) throw new Error('This login is read-only');
   if (item && (!item.raw || typeof item.raw !== 'object' || !item.id)) throw new Error('Login data is incomplete; sync and try again');
   if (!v || !Array.isArray(v.uris)) throw new Error('Login URLs are invalid');
@@ -369,6 +385,9 @@ export async function saveCipher(s, userKey, item, v) {
 
 // Moves an item to the trash, as the official clients' Delete does (restorable there for 30 days).
 export const deleteCipher = (s, id) => api(s, `/ciphers/${id}/delete`, 'PUT');
+// Ward: archiving keeps an item but takes it out of the lists, search and autofill. Both answer with the cipher.
+export const archiveCipher = (s, id) => api(s, `/ciphers/${id}/archive`, 'PUT');
+export const unarchiveCipher = (s, id) => api(s, `/ciphers/${id}/unarchive`, 'PUT');
 
 // The list includes ICANN and private suffixes (for example github.io and pages.dev). vendor/psl.sh stores the rules
 // in lookup form (ASCII, lowercase, by kind), so building the sets is all that's left; done on first use.
@@ -378,7 +397,7 @@ const psl = () => pslRules || (pslRules = { exact: ruleSet(PSL_EXACT), wildcard:
 
 // Base domains computed ahead (stored with each cached login as d, and with the equivalent domain groups) carry
 // the suffix list they came from; after a list update they are ignored and recomputed.
-export const DOMAINS_VERSION = PSL_DATE;
+export const DOMAINS_VERSION = `${PSL_DATE}-web`;
 const withDomains = (i) => (i.uris?.length && i.dv !== DOMAINS_VERSION ? { ...i, d: i.uris.map((u) => domainOf(u)), dv: DOMAINS_VERSION } : i);
 
 // Pure string -> string lookups repeated for every saved URL on every match: remembered (bounded, cleared when full).
@@ -458,12 +477,30 @@ const baseDomainOf = memo((raw) => {
   return p.length <= suffix ? host : p.slice(-(suffix + 1)).join('.');
 });
 export const baseDomain = (host) => baseDomainOf(String(host ?? ''));
+// Ward: do two page addresses belong to one site? Signing in after a fill needs it: a frame inside another site is filled, never submitted.
+export const sameSite = (a, b) => { try { return baseDomain(new URL(a).hostname) === baseDomain(new URL(b).hostname); } catch { return false; } };
 
+// Reject explicit non-http(s) schemes (ssh://, ftp://, postgres://, androidapp://, mailto:, etc.) while allowing
+// schemeless hosts with ports (localhost:8080, example.com:8443/login).
+const NON_WEB_SCHEME = /^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i;
 const toURL = (u) => new URL(/^[a-z][\w+.-]*:\/\//i.test(u) ? u : `https://${u}`);
+const webURL = (u) => {
+  if (typeof u !== 'string' || !u) return null;
+  if (NON_WEB_SCHEME.test(u) && !/^https?:\/\//i.test(u)) return null;
+  try {
+    const parsed = toURL(u);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+  } catch {
+    return null;
+  }
+};
 
 const domainOfUrl = memo((u) => {
   try {
-    return baseDomain(plainUriHost(u) ?? toURL(u).hostname);
+    const fast = plainUriHost(u);
+    if (fast) return baseDomain(fast);
+    const parsed = webURL(u);
+    return parsed ? baseDomain(parsed.hostname) : null;
   } catch {
     return null;
   }
@@ -562,8 +599,8 @@ function matchesPage(item, { url, page, site, plainHttp }, equiv) {
       if (plainHttp && !httpAllowed(u)) return false;
       switch (item.m?.[n] ?? defaultMatch) {
         case 0: { const d = known ? known[n] : domainOf(u); return !!d && (d === site || !!equiv?.get(site)?.has(d)); }
-        case 1: return toURL(u).host === page.host;
-        case 2: { const s = toURL(u); return s.origin === page.origin && (url.startsWith(u) || page.href.startsWith(s.href)); } // Ward: same origin first
+        case 1: { const s = webURL(u); return !!s && s.host === page.host; }
+        case 2: { const s = webURL(u); return !!s && s.origin === page.origin && (url.startsWith(u) || page.href.startsWith(s.href)); } // Ward: same origin first
         case 3: return url === u;
         case 4: return new RegExp(u, 'i').test(url);
         default: return false;
@@ -662,6 +699,7 @@ export async function totp(secret, now = Date.now()) {
   if (typeof secret !== 'string' || !secret.trim()) throw new Error('Bad TOTP secret');
   let algo = 'SHA-1', digits = 6, period = 30;
   if (/^otpauth:/i.test(secret)) {
+    if (!/^otpauth:\/\/totp(?:\/|\?|$)/i.test(secret)) throw new Error('Only TOTP codes are supported');
     const q = new URL(secret).searchParams;
     secret = q.get('secret') || '';
     const algorithm = q.get('algorithm')?.toUpperCase() || 'SHA1';

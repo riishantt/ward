@@ -11,6 +11,7 @@ import { mutateAccounts, withStateLock, clearSessionForLock, AUTO_LOCK_CHOICES, 
 import { fillTab, formFrameAllowed } from './autofill.js';
 import * as touch from './touch.js';
 import * as pin from './pin.js';
+import { loginUrl } from './favicon.js'; // Ward local patch: site logos
 import { storeSync, strip, hasInvocation, SIGNALR_PING, syncOpenVault } from './sync.js';
 import * as gen from './gen.js';
 import { securityKeyPrompt } from './twostep.js';
@@ -25,6 +26,35 @@ assert.equal((await bw.totp('otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3
 assert.equal((await bw.totp('GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ', 1111111109e3)).code, '081804');
 assert.deepEqual(strip({ id: '1', name: 'Org', raw: { edit: false }, key: 'k', notes: 'n', fields: [], history: ['old'] }),
   { id: '1', name: 'Org', note: true, ro: true }, 'sync.js strip preserves ro and drops history');
+{
+  // SignalR ReceiveMessage invocation frame builder (mirrors Vaultwarden MessagePack layout).
+  const encStr = (s) => { const b = new TextEncoder().encode(s); return b.length < 32 ? [0xa0 | b.length, ...b] : [0xd9, b.length, ...b]; };
+  const frame = (target, args) => {
+    const body = [0x95, 0x01, 0x80, 0xc0, ...encStr(target), 0x90 | args.length, ...args.flat()];
+    return body.length < 128 ? [body.length, ...body] : [(body.length & 0x7f) | 0x80, body.length >> 7, ...body];
+  };
+  const note = (type) => [0x83, ...encStr('ContextId'), 0xc0, ...encStr('Type'), type, ...encStr('Payload'), 0x81, ...encStr('RevisionDate'), 0xd7, 0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+  // Exact frame captured from Vaultwarden (Send create Type 12, delete Type 14).
+  const realCreate = '9c01950180c0ae526563656976654d6573736167659183a9436f6e746578744964c0a4547970650ca75061796c6f616483a24964d92432663265346530382d353130612d343063622d396665362d373230336133336663393631a6557365724964d92436626664353736612d626334662d343932372d623539642d313933343836303337346331ac5265766973696f6e44617465d7ffb0de94a06b32f8b7';
+  const hex = (s) => new Uint8Array(s.match(/../g).map((x) => parseInt(x, 16)));
+  assert.equal(hasInvocation(hex(realCreate)), false, 'captured Vaultwarden Send create frame skips /sync');
+  assert.equal(hasInvocation(hex(realCreate.replace('547970650c', '547970650e'))), false, 'captured Vaultwarden Send delete frame skips /sync');
+  assert.equal(hasInvocation(hex(realCreate.replace('547970650c', '5479706500'))), true, 'captured Vaultwarden cipher update frame triggers /sync');
+  for (const t of [12, 13, 14]) assert.equal(hasInvocation(new Uint8Array(frame('ReceiveMessage', [note(t)]))), false, `Send update type ${t} skips /sync`);
+  for (const t of [0, 5, 11]) assert.equal(hasInvocation(new Uint8Array(frame('ReceiveMessage', [note(t)]))), true, `vault update type ${t} triggers /sync`);
+  assert.equal(hasInvocation(new Uint8Array([...SIGNALR_PING, ...frame('ReceiveMessage', [note(12)])])), false, 'ping + Send skips /sync');
+  assert.equal(hasInvocation(new Uint8Array([...frame('ReceiveMessage', [note(12)]), ...frame('ReceiveMessage', [note(0)])])), true, 'Send + vault triggers /sync');
+  assert.equal(hasInvocation(new Uint8Array(frame('OtherTarget', [note(12)]))), true, 'unknown target fails safe to /sync');
+  assert.equal(hasInvocation(new Uint8Array([0x05, 0x95, 0x01, 0x80, 0xc0, 0xa0])), true, 'minimal/ambiguous invocation fails safe to /sync');
+  assert.equal(hasInvocation(new Uint8Array(frame('ReceiveMessage', [note(12), note(0)]))), true, 'mixed args fails safe to /sync');
+  // Deeply nested MessagePack arrays (>32 levels) inside an invocation frame must not overflow the call stack (#20)
+  const nested = new Uint8Array(202);
+  nested[0] = 0x92; nested[1] = 0x01; // invocation frame (type 1) whose second element is nested 200 deep
+  nested.fill(0x91, 2, 201);
+  nested[201] = 0x01;
+  const framedNested = new Uint8Array([202 | 0x80, 1, ...nested]);
+  assert.equal(hasInvocation(framedNested), true, 'deeply nested MessagePack frame fails safe without RangeError');
+}
 await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=7'), /digits/i);
 await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=100000'), /digits/i);
 await assert.rejects(bw.totp('otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=-1'), /period/i);
@@ -112,6 +142,31 @@ assert.ok(bw.matches(item(['https://example.com/login'], [3]), 'https://example.
 assert.ok(!bw.matches(item(['https://example.com/login'], [3]), 'https://example.com/login?x'));
 assert.ok(bw.matches(item(['^https://(www\\.)?example\\.com/'], [4]), 'https://www.example.com/a'));
 assert.ok(!bw.matches(item(['(unclosed'], [4]), 'https://example.com/'));
+// Non-HTTP(S) schemes must never match HTTPS pages (#6)
+for (const u of ['ssh://admin.company.com', 'ftp://company.com', 'postgres://db.company.com:5432/app', 'androidapp://company.com', 'mailto:user@company.com']) {
+  assert.equal(bw.domainOf(u), null, `domainOf rejects non-web scheme: ${u}`);
+  for (const m of [0, 1, 2]) assert.ok(!bw.matches(item([u], [m]), 'https://company.com/'), `match ${m} rejects ${u} on https page`);
+}
+assert.equal(bw.domainOf('example.com:8443/login'), 'example.com', 'schemeless host with port still matches');
+assert.ok(bw.matches(item(['example.com:8443'], [1]), 'https://example.com:8443/'), 'host match allows schemeless host:port');
+// bw.api() and post() enforce redirect: 'error', credentials: 'omit', cache: 'no-store' (#8)
+{
+  const realFetch = globalThis.fetch, calls = [];
+  globalThis.fetch = async (url, init) => { calls.push({ url, init }); return { ok: true, status: 200, text: async () => '{}', json: async () => ({ kdf: 0, kdfIterations: 600000 }) }; };
+  try {
+    await bw.api({ server: 'https://vault.example.com', tokens: { access: 'tok', expires: Date.now() + 3600e3 } }, '/sync');
+    await bw.prelogin('https://vault.example.com', 'a@example.com');
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(calls[0].init.redirect, 'error', 'bw.api disables redirects');
+  assert.equal(calls[0].init.credentials, 'omit', 'bw.api omits cookies');
+  assert.equal(calls[0].init.cache, 'no-store', 'bw.api disables HTTP cache');
+  assert.equal(calls[1].init.redirect, 'error', 'post disables redirects');
+  assert.equal(calls[1].init.credentials, 'omit', 'post omits cookies');
+  assert.equal(calls[1].init.cache, 'no-store', 'post disables HTTP cache');
+}
+// HOTP URIs are rejected as TOTP (#22)
+await assert.rejects(bw.totp('otpauth://hotp/Example:alice?secret=JBSWY3DPEHPK3PXP&counter=1'), /Only TOTP/);
+assert.ok((await bw.totp('otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP')).code.length === 6);
 assert.ok(!bw.matches(item(['https://example.com'], [5]), 'https://example.com/'));
 assert.ok(bw.matches(item(['https://example.com', 'https://x.org'], [5, null]), 'https://x.org/'));
 // equivalent domains
@@ -310,14 +365,13 @@ assert.ok(!shouldAutoLock('locked', { autoLock: 0 }), '"when the browser quits" 
     set: async (o) => { for (const [x, v] of Object.entries(o)) d.set(x, structuredClone(v)); },
     remove: async (k) => { for (const x of [].concat(k)) d.delete(x); },
     clear: async () => d.clear() }; };
-  const pinStub = { v: 1, kdf: 'pbkdf2', iterations: 600000, salt: 'AA==', wrapped: { a: { iv: 'AA==', ct: 'AA==' } }, persist: false };
+  const pinStub = { a: '2.AA==|AA==|AA==' }; // Ward local patch: the wrapped keys (pin.js)
   const l = mem({ accounts: [{ id: 'a', persistKey: 'k' }, { id: 'b' }] });
-  const s = mem({ 'a:key': 'k', 'a:list': '[]', 'pending:3': { password: 'x' }, 'draft:popup': { view: 'edit' }, 'save:1': {}, 'pk:1': {}, pinUnlock: pinStub, pinFails: 2 });
+  const s = mem({ 'a:key': 'k', 'a:list': '[]', 'pending:3': { password: 'x' }, 'draft:popup': { view: 'edit' }, 'save:1': {}, 'pk:1': {}, pinWrapped: pinStub });
   await lockEverything(l, s);
   assert.deepEqual(l.d.get('accounts'), [{ id: 'a' }, { id: 'b' }], 'auto-lock drops persisted keys');
-  assert.deepEqual([...s.d.keys()].sort(), ['pinFails', 'pinUnlock'], 'auto-lock clears keys, lists, drafts and hand-offs while preserving session PIN');
-  assert.deepEqual(s.d.get('pinUnlock'), pinStub);
-  assert.equal(s.d.get('pinFails'), 2);
+  assert.deepEqual([...s.d.keys()].sort(), ['pinWrapped'], 'auto-lock clears keys, lists, drafts and hand-offs while preserving session PIN');
+  assert.deepEqual(s.d.get('pinWrapped'), pinStub);
 }
 console.log('ward hardening checks ok');
 
@@ -352,6 +406,7 @@ console.log('ward hardening checks ok');
   assert.equal(touch.passwordDue(Date.now()), false, 'typed now: not due');
   assert.equal(touch.passwordDue(Date.now() - 13 * 864e5), false, '13 days: not due');
   assert.equal(touch.passwordDue(Date.now() - 15 * 864e5), true, '15 days: due');
+  assert.equal(touch.passwordDue(Date.now() + 60e3), true, 'clock rollback (future passwordAt): due');
   assert.equal(touch.passwordDue(undefined), true, 'never typed: due');
   assert.equal(rec.passwordAt, undefined, 'enrolling cannot reset the password timer');
   mockCreds.get = async () => ({ getClientExtensionResults: () => ({ prf: {} }) });
@@ -362,68 +417,26 @@ console.log('ward hardening checks ok');
 }
 console.log('touch id checks ok');
 
-{ // PIN unlock: session PBKDF2-SHA256 600k and local Argon2id 64 MiB, AAD-bound AES-256-GCM, 5-strike wipe, 14-day expiry.
+{ // PIN unlock (Ward local patch, pin.js): the PIN through the vault's KDF wraps its user key; tries counted first.
   const mem = (init = {}) => { const d = new Map(Object.entries(init)); return { d,
-    get: async (k) => { const ks = k == null ? [...d.keys()] : Array.isArray(k) ? k : [k]; return Object.fromEntries(ks.filter((x) => d.has(x)).map((x) => [x, structuredClone(d.get(x))])); },
-    set: async (o) => { for (const [x, v] of Object.entries(o)) d.set(x, structuredClone(v)); },
-    remove: async (k) => { for (const x of [].concat(k)) d.delete(x); },
-    clear: async () => d.clear() }; };
-  const k1 = crypto.getRandomValues(new Uint8Array(64)), k2 = crypto.getRandomValues(new Uint8Array(64));
-  // Session PIN (default): PBKDF2-SHA256 600k, any non-empty PIN accepted
-  const sRec = await pin.createRecord('1234', [['a', k1], ['b', k2]], { persist: false });
-  assert.equal(sRec.kdf, 'pbkdf2');
-  assert.equal(sRec.iterations, 600_000);
-  assert.equal(sRec.persist, false);
-  assert.ok(!JSON.stringify(sRec).includes(Buffer.from(k1).toString('base64')), 'raw vault key is never stored');
-  const sGot = new Map(await pin.unlockKeys(sRec, '1234', 0)); // session PIN does not expire on passwordAt=0
-  assert.deepEqual(sGot.get('a'), k1);
-  assert.deepEqual(sGot.get('b'), k2);
-  // Single-char PIN works (no arbitrary length rules)
-  const shortRec = await pin.createRecord('7', [['a', k1]], { persist: false, kdfOpts: { iterations: 1000 } });
-  assert.deepEqual((await pin.unlockKeys(shortRec, '7'))[0][1], k1);
-  await assert.rejects(pin.createRecord('', [['a', k1]]), /Enter a PIN/);
-  // Wrong PIN and AAD mismatch
-  await assert.rejects(pin.unlockKeys(sRec, '9999'), (e) => e.wrongPin === true);
-  const swapped = { ...sRec, wrapped: { a: sRec.wrapped.b, b: sRec.wrapped.a } };
-  await assert.rejects(pin.unlockKeys(swapped, '1234'), (e) => e.wrongPin === true, 'wrapped key is AAD-bound to accountId');
-  // Local PIN: Argon2id 64 MiB / 3 / 4 + 14-day passwordAt cadence
-  const lRec = await pin.createRecord('my-passphrase', [['a', k1]], { persist: true });
-  assert.equal(lRec.kdf, 'argon2id');
-  assert.equal(lRec.memory, 64);
-  assert.equal(lRec.iterations, 3);
-  assert.equal(lRec.parallelism, 4);
-  assert.equal(lRec.persist, true);
-  const now = Date.now();
-  assert.deepEqual((await pin.unlockKeys(lRec, 'my-passphrase', now))[0][1], k1);
-  await assert.rejects(pin.unlockKeys(lRec, 'my-passphrase', now - 15 * 864e5, now), (e) => e.needPassword === true, 'local PIN enforces 14-day master password cadence');
-  await assert.rejects(pin.unlockKeys(lRec, 'my-passphrase', 0, now), (e) => e.needPassword === true);
-  await assert.rejects(pin.unlockKeys(lRec, 'wrong', now, now), (e) => e.wrongPin === true);
-  // Storage placement, cross-store cleanup, 5-strike wipe, and account pruning
-  const local = mem(), session = mem();
-  await pin.savePin(local, session, sRec);
-  assert.ok(session.d.has('pinUnlock') && !local.d.has('pinUnlock'));
-  for (let i = 1; i <= 4; i++) {
-    const r = await pin.recordPinFail(local, session, false);
-    assert.deepEqual(r, { fails: i, remaining: 5 - i, wiped: false });
-  }
-  const fifth = await pin.recordPinFail(local, session, false);
-  assert.deepEqual(fifth, { fails: 5, remaining: 0, wiped: true }, '5th wrong session PIN wipes pinUnlock');
-  assert.ok(!session.d.has('pinUnlock') && !session.d.has('pinFails'));
-  // Local PIN 5-strike wipe (pinFails in local, survives session clear)
-  await pin.savePin(local, session, lRec);
-  assert.ok(local.d.has('pinUnlock') && !session.d.has('pinUnlock'));
-  for (let i = 1; i <= 4; i++) await pin.recordPinFail(local, session, true);
-  assert.equal(local.d.get('pinFails'), 4);
-  const fifthLocal = await pin.recordPinFail(local, session, true);
-  assert.equal(fifthLocal.wiped, true, '5th wrong local PIN wipes pinUnlock');
-  assert.ok(!local.d.has('pinUnlock') && !local.d.has('pinFails'));
-  // prunePinAccount
-  await pin.savePin(local, session, sRec);
-  const afterA = await pin.prunePinAccount(local, session, 'a');
-  assert.deepEqual(Object.keys(afterA.wrapped), ['b']);
-  const afterB = await pin.prunePinAccount(local, session, 'b');
-  assert.equal(afterB, null);
-  assert.ok(!session.d.has('pinUnlock'));
+    get: async (k) => (d.has(k) ? { [k]: structuredClone(d.get(k)) } : {}),
+    set: async (o) => { for (const [x, v] of Object.entries(o)) d.set(x, structuredClone(v)); } }; };
+  const k1 = crypto.getRandomValues(new Uint8Array(64));
+  const a = { email: 'a@example.com', kdf: { kdf: 0, kdfIterations: 100_000 } }, b = { ...a, email: 'b@example.com' };
+  const w = await pin.wrap('1234', a, k1);
+  assert.deepEqual(new Uint8Array(await pin.unwrap('1234', a, w)), k1);
+  assert.ok(!w.includes(Buffer.from(k1).toString('base64')), 'the raw key is never stored');
+  await assert.rejects(pin.unwrap('9999', a, w), /Wrong PIN/);
+  await assert.rejects(pin.unwrap('1234', b, w), /Wrong PIN/, 'bound to the account');
+  assert.equal(await pin.open(await pin.seal('1234', k1), k1), '1234', 'the sealed PIN opens with the user key');
+  let lock = Promise.resolve();
+  const withLock = (fn) => (lock = lock.then(fn, fn));
+  const l = mem({ pinUnlock: { v: 1, fails: 0, enc: { a: 'x' } } });
+  const tries = await Promise.all(Array.from({ length: 8 }, () => pin.reserveTry(l, withLock)));
+  assert.deepEqual(tries.map((t) => t?.fails ?? null), [1, 2, 3, 4, 5, null, null, null], 'tries at once stop at the limit');
+  assert.equal(l.d.get('pinUnlock').fails, pin.TRIES);
+  assert.deepEqual(l.d.get('pinUnlock').enc, { a: 'x' });
+  assert.equal(await pin.reserveTry(mem(), withLock), null, 'no PIN set');
 }
 console.log('pin unlock checks ok');
 
@@ -718,6 +731,24 @@ await sessionStore.set({
 });
 const perAccountMenu = await sendRuntime({ bwliteMenu: true }, { tab: { id: 1 }, url: 'https://shared.example/login' });
 assert.deepEqual(perAccountMenu.map((i) => i.username), ['a'], 'equivalent domains stay scoped to their account');
+{ // Ward: an archived item is kept but never offered or filled.
+  const page = { tab: { id: 1 }, url: 'https://two.example/login' };
+  await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'b', password: 'p', uris: ['https://two.example'] },
+    { id: 'b9', name: 'Old', username: 'gone', password: 'p', uris: ['https://two.example'], archivedDate: '2026-12-30T12:00:00Z' }]) });
+  assert.deepEqual((await sendRuntime({ bwliteMenu: true }, page)).map((i) => i.username), ['b'], 'no archived login in the menu');
+  assert.equal(await sendRuntime({ bwliteFillKey: 'b:b9' }, page), null, 'nor a fill of it by key');
+  // Oversized/untrusted WebAuthn options are rejected or stripped before storing in chrome.storage.session (#12)
+  const pkSender = { tab: { id: 77, url: 'https://two.example/login' }, url: 'https://two.example/login', origin: 'https://two.example', frameId: 0, documentId: 'doc-pk' };
+  const hugeAllow = Array.from({ length: 65 }, (_, n) => ({ type: 'public-key', id: `id-${n}` }));
+  const overRes = await sendRuntime({ bwliteReq: 'pk-over', kind: 'get', options: { challenge: 'abc', rpId: 'two.example', allowCredentials: hugeAllow } }, pkSender);
+  assert.equal(overRes.fallback, true, 'rejects allowCredentials exceeding 64 descriptors');
+  const hugeUser = await sendRuntime({ bwliteReq: 'pk-user', kind: 'create', options: { challenge: 'abc', rp: { id: 'two.example', name: 'Two' }, user: { id: 'x'.repeat(200), name: 'u' }, pubKeyCredParams: [{ alg: -7, type: 'public-key' }] } }, pkSender);
+  assert.equal(hugeUser.fallback, true, 'rejects oversized user.id');
+  const bloated = await sendRuntime({ bwliteReq: 'pk-ext', kind: 'get', conditional: true, options: { challenge: 'abc', rpId: 'two.example', extensions: { credProps: true, junk: 'A'.repeat(200000) } } }, pkSender);
+  assert.equal(bloated.hold, true, 'valid request with extra extension blob is sanitized');
+  assert.deepEqual(sessionStore.data.get('cpk:77')?.options?.extensions, { credProps: true }, 'extensions stripped to credProps only in session storage');
+  await sessionStore.remove('cpk:77');
+}
 await sessionStore.set({ 'b:list': JSON.stringify([{ id: 'b1', name: 'B', username: 'b', password: 'p', totp: 'otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=7', uris: ['https://two.example'] }]) });
 const badTotpFill = await sendRuntime({ bwliteFillKey: 'b:b1' }, { tab: { id: 1 }, url: 'https://two.example/login' });
 assert.equal(badTotpFill.password, 'p', 'bad TOTP does not suppress password fill');
@@ -1187,6 +1218,10 @@ assert.equal((await sendRuntime({ bwliteSaveOpen: subKey }, { tab: { id: 7 }, fr
     await localStore.set({ noSignInSites: ['other.example'] });
     assert.equal(await fill(), true, 'another site listed changes nothing here');
     await localStore.remove('noSignInSites');
+    const framed = (top) => ({ ...at(21), frameId: 3, tab: { ...at(21).tab, url: top } });
+    assert.equal(await fill(framed('https://evil.example/')), false, "in another site's page: filled, never signed in");
+    assert.equal((await sendRuntime({ bwliteFillKey: 'm:l1' }, framed('https://evil.example/'))).password, 'pw-m', 'the fill itself still works there');
+    assert.equal(await fill(framed('https://www.menu.example/')), true, "a frame of the page's own site still signs in");
     await localStore.set({ signInAfterFill: false });
     assert.equal(await fill(), false, 'switch off: fill only');
     await localStore.remove('signInAfterFill');
@@ -1728,9 +1763,9 @@ function makePopup(hash, initial = {}, options = {}) {
   };
   const context = {
     window, top: window.top, parent: window.parent, location: { hash }, document, chrome,
-    bw: bwHarness, qr: options.qr || { scanTab: async () => { throw new Error('No QR code found'); } }, fillTab: options.fillTab || (async () => false), withStateLock, mutateAccounts, clearSessionForLock, AUTO_LOCK_CHOICES, autoLockMinutes, touch, pin, storeSync, strip, fillFormTab: async () => 0, formFrameAllowed,
+    bw: bwHarness, qr: options.qr || { scanTab: async () => { throw new Error('No QR code found'); } }, fillTab: options.fillTab || (async () => false), withStateLock, mutateAccounts, clearSessionForLock, AUTO_LOCK_CHOICES, autoLockMinutes, touch, pin, loginUrl, logo: async () => null, storeSync, strip, fillFormTab: async () => 0, formFrameAllowed,
     navigator: { clipboard: { writeText: async () => {} } }, localStorage: {},
-    crypto: globalThis.crypto || nodeCrypto.webcrypto, TextDecoder, URL, Intl, structuredClone,
+    crypto: globalThis.crypto || nodeCrypto.webcrypto, TextEncoder, TextDecoder, URL, Intl, structuredClone, innerWidth: 380,
     console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
     addEventListener: () => {}, ResizeObserver: class { observe() {} }, screen: { availHeight: 900 }, innerHeight: 600,
   };
@@ -1771,6 +1806,32 @@ await useButton.onclick({ isTrusted: true });
 assert.equal(passkeyCalls, 1, 'Use invokes passkey signing');
 assert.equal(passkeyPopup.sent.at(-1)[1].bwliteRes, 'use-request', 'passkey Use answers the originating request');
 assert.deepEqual(passkeyPopup.sent.at(-1)[1].result, { id: 'credential-result' });
+{ // a re-prompt login: its passkey signs only after the master password, and a request that ended meanwhile is never signed
+  let signed = 0;
+  const guardedPk = async () => {
+    const p = makePopup('#pk=rp', {
+      local: { accounts: [passkeyAccount] },
+      session: { 'acct:key': popupKey, 'acct:list': JSON.stringify(popupList('acct', { id: 'cipher', reprompt: true, passkeys: [{ rpId: 'example.com', credentialId: 'b64.AAEC', userName: 'user' }] })),
+        'pk:rp': { ...pkRequest, id: 'rp-request' } },
+    }, { bw: { unlock: async (pw) => new Uint8Array(64).fill(pw === 'right' ? 0 : 1), passkeyGet: async () => (signed++, { id: 'credential-result' }) } });
+    await p.api.start();
+    await findButton(p.app, 'Sign in').onclick({ isTrusted: true });
+    const form = p.app.children.find((c) => c.tagName === 'FORM');
+    assert.ok(form, 'a re-prompt passkey asks for the master password in its window');
+    const answerWith = async (pw) => { form.children[0].children[0].value = pw; form.listeners.submit({ preventDefault() {} }); await new Promise((r) => setTimeout(r, 15)); };
+    return { p, answerWith };
+  };
+  const a = await guardedPk();
+  await a.answerWith('wrong');
+  assert.equal(signed, 0, 'a wrong master password signs nothing');
+  await a.answerWith('right');
+  assert.equal(signed, 1, 'the right one signs');
+  assert.deepEqual(a.p.sent.at(-1)[1].result, { id: 'credential-result' });
+  const b = await guardedPk();
+  await b.p.session.remove('pk:rp');
+  await b.answerWith('right');
+  assert.equal(signed, 1, 'a request cancelled during the prompt is never signed');
+}
 const expiryPk = makePopup('#pk=expiry', { session: { 'pk:expiry': { ...pkRequest, id: 'expiry-request', expires: Date.now() + 20 } } });
 await expiryPk.api.start();
 await new Promise((resolve) => setTimeout(resolve, 40));
@@ -2189,6 +2250,47 @@ for (const pw of ['wrong', 'right']) {
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(copied, pw === 'right' ? ['pass'] : [], `copies only after the right master password (${pw})`);
 }
+{ // Split-view detail pane must not decrypt/render a reprompt Secure Note or persist/restore reprompt edit drafts (#5)
+  const textOf = (n) => (n?.textContent || '') + (n?.children || []).map(textOf).join('');
+  let decrypts = 0;
+  const rawNote = { id: 'sn', type: 2, reprompt: 1 };
+  const fullNote = { id: 'sn', type: 2, name: 'Secret Note', reprompt: true, notes: 'top-secret-body', fields: [{ name: 'Hint', type: 0, value: 'secret-field' }], uris: [], raw: { edit: true, reprompt: 1, attachments: [{ id: 'f1', fileName: 'secret.pdf' }] } };
+  const noteList = [{ id: 'sn', type: 2, name: 'Secret Note', reprompt: true, note: true, uris: [], a: 'rp' }];
+  const snPop = makePopup('', {
+    local: { accounts: [{ ...popupAccount('rp'), lastSync: Date.now() }], 'rp:profile': { privateKey: 'x', organizations: [] }, 'rp:c:sn': rawNote },
+    session: { 'rp:key': popupKey, 'rp:list': JSON.stringify(noteList) },
+  }, { bw: { unlock: async (pw) => new Uint8Array(64).fill(pw === 'right' ? 0 : 1), decryptVault: async () => (decrypts++, [fullNote]) } });
+  snPop.context.chrome.tabs.getCurrent = async () => undefined;
+  snPop.context.document.documentElement.classList = { add() {}, contains() { return false; } };
+  await snPop.api.start();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(decrypts, 0, 'reprompt item in split-view does not decrypt before master password');
+  assert.equal(textOf(snPop.app).includes('••••••••••'), true, 'reprompt Secure Note renders masked placeholder in split-view');
+  assert.equal(textOf(snPop.app).includes('top-secret-body'), false, 'reprompt Secure Note body stays hidden');
+  assert.equal(textOf(snPop.app).includes('secret-field'), false, 'reprompt text custom field stays hidden');
+  const editBtn = byTitle(snPop.app, 'Edit · Secret Note')[0];
+  assert.ok(editBtn, 'Edit button present for reprompt note');
+  editBtn.onclick();
+  const form = snPop.app.children.find((c) => c.tagName === 'FORM');
+  form.children[0].children[0].value = 'right';
+  form.listeners.submit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(!snPop.app.children.some((c) => textOf(c).includes('Wrong master password')), 'the right password opens the editor');
+  // A draft of a reprompt item comes back only after the master password
+  const draftPop = makePopup('', {
+    local: { accounts: [{ ...popupAccount('rp'), lastSync: Date.now() }], 'rp:profile': { privateKey: 'x', organizations: [] }, 'rp:c:sn': rawNote },
+    session: { 'rp:key': popupKey, 'rp:list': JSON.stringify(noteList), 'draft:popup': { view: 'edit', type: 2, item: { a: 'rp', id: 'sn' }, name: 'Secret Note', notes: 'leaked', at: Date.now() } },
+  }, { bw: { unlock: async (pw) => new Uint8Array(64).fill(pw === 'right' ? 0 : 1), decryptVault: async () => [fullNote] } });
+  const draftForm = () => draftPop.app.children.find((c) => c.tagName === 'FORM');
+  const values = (n) => [n?.value, ...(n?.children || []).flatMap(values)];
+  await draftPop.api.start();
+  assert.ok(textOf(draftPop.app).includes('Master password for Secret Note'), 'a reprompt draft asks first');
+  assert.ok(!values(draftPop.app).includes('leaked'), 'and shows nothing of it');
+  draftForm().children[0].children[0].value = 'right';
+  draftForm().listeners.submit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(values(draftPop.app).includes('leaked'), 'then the draft is back, nothing typed is lost');
+}
 { // Ward UI (option E): selection, Fill only where it can work, one-click copy, clipboard clear for secrets only
   const listItems = [
     { id: 'gh', name: 'GitHub', username: 'ann', password: 'pw1', uris: ['https://example.com'], totp: 'JBSWY3DPEHPK3PXP', a: 'ui' },
@@ -2394,60 +2496,69 @@ for (const pw of ['wrong', 'right']) {
       assert.equal(!!findById(forPage.app, 'search'), !back, 'the list shows only when Ward stays');
     }
 
-    // 0.24.0: PIN unlock gate, 5-strike wipe, lockAll preserving session PIN, and local PIN 14-day expiry.
+    // Ward local patch: the PIN form on the unlock screen, tries counted before the check, and the limit.
     const pinKey = new Uint8Array(64).fill(9);
     const pinEnc = await bw.encrypt(JSON.stringify(allyItems.map((i) => ({ ...i, a: 'p1' }))), pinKey);
-    const fastSessionPin = await pin.createRecord('4242', [['p1', pinKey]], { persist: false, kdfOpts: { iterations: 1000 } });
+    const pinAcct = { ...popupAccount('p1'), email: 'p1@example.com', kdf: { kdf: 0, kdfIterations: 100_000 }, lastSync: Date.now(), protectedKey: 'enc' };
+    const pinWrapped = { p1: await pin.wrap('4242', pinAcct, pinKey) };
+    const pinRecord = (fails) => ({ v: 1, persistent: false, fails, enc: { p1: 'sealed' } });
     const oldPwAt = Date.now() - 20 * 864e5;
+    const settle = async (ok) => { for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 20)); };
     const pinPop = makePopup('', {
-      local: { accounts: [{ ...popupAccount('p1'), lastSync: Date.now(), protectedKey: 'enc' }], 'p1:index4': pinEnc, passwordAt: oldPwAt },
-      session: { pinUnlock: fastSessionPin, pinFails: 2, unlockTab: { id: 55, url: 'https://ally.example/login', windowId: 7, at: Date.now() } },
+      local: { accounts: [pinAcct], 'p1:index4': pinEnc, passwordAt: oldPwAt, pinUnlock: pinRecord(2) },
+      session: { pinWrapped, unlockTab: { id: 55, url: 'https://ally.example/login', windowId: 7, at: Date.now() } },
     }, { tabs: [{ id: 99, url: 'chrome-extension://id/popup.html' }] });
     await pinPop.api.start();
     const pForm = findTag(pinPop.app, 'FORM');
     assert.ok(pForm && textOf(pForm).includes('PIN'), 'locked popup with PIN shows PIN form first');
-    assert.ok(buttonsOf(pinPop.app, 'Use master password').length > 0, 'Use master password toggle is shown');
-    // Wrong PIN increments pinFails and shows attempts left
+    assert.ok(textOf(pinPop.app).includes('Master password'), 'and the master password under it');
     inputs(pForm)[0].value = '0000';
     await pForm.listeners.submit({ preventDefault() {} });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(pinPop.session.data.get('pinFails'), 3, 'wrong PIN increments pinFails');
-    assert.ok(textOf(pinPop.app).includes('2 attempts left'), 'shows remaining attempts');
-    // Correct PIN unlocks vault, resets pinFails, does NOT reset passwordAt, and renders vaultView with Fill
+    await settle(() => textOf(pinPop.app).includes('Wrong PIN'));
+    assert.equal(pinPop.local.data.get('pinUnlock').fails, 3, 'a wrong PIN is counted once');
+    assert.ok(textOf(pinPop.app).includes('2 tries left'), 'shows the tries left');
+    assert.equal(pinPop.session.data.get('p1:key'), undefined, 'a wrong PIN opens nothing');
     inputs(pForm)[0].value = '4242';
     await pForm.listeners.submit({ preventDefault() {} });
-    await new Promise((r) => setTimeout(r, 40));
+    await settle(() => buttonsOf(pinPop.app, 'Fill').length);
     assert.equal(pinPop.session.data.get('p1:key'), bw.b64(pinKey), 'PIN unlock publishes vault key to session');
-    assert.equal(pinPop.session.data.get('pinFails'), undefined, 'successful PIN unlock resets pinFails');
+    assert.equal(pinPop.local.data.get('pinUnlock').fails, 0, 'the right PIN resets the count');
     assert.equal(pinPop.local.data.get('passwordAt'), oldPwAt, 'PIN unlock never resets passwordAt');
     assert.ok(buttonsOf(pinPop.app, 'Fill').length > 0, 'PIN unlock runs entered() and shows Fill');
-    // lockAll preserves session pinUnlock while clearing vault key and drafts
     await pinPop.session.set({ 'draft:popup': { view: 'edit', at: Date.now() } });
     await pinPop.api.lockAll();
     assert.equal(pinPop.session.data.get('p1:key'), undefined, 'lockAll clears vault key');
     assert.equal(pinPop.session.data.get('draft:popup'), undefined, 'lockAll clears drafts');
-    assert.ok(pinPop.session.data.get('pinUnlock'), 'lockAll preserves session pinUnlock');
-    // 5-strike wipe falls back to master password form
-    const wipePop = makePopup('', {
-      local: { accounts: [{ ...popupAccount('p1'), lastSync: Date.now(), protectedKey: 'enc' }], 'p1:index4': pinEnc },
-      session: { pinUnlock: fastSessionPin, pinFails: 4 },
-    });
+    assert.ok(pinPop.session.data.get('pinWrapped')?.p1, 'lockAll keeps the wrapped keys');
+    const wipePop = makePopup('', { local: { accounts: [pinAcct], 'p1:index4': pinEnc, pinUnlock: pinRecord(4) }, session: { pinWrapped } });
     await wipePop.api.start();
     const wForm = findTag(wipePop.app, 'FORM');
     inputs(wForm)[0].value = 'wrong';
     await wForm.listeners.submit({ preventDefault() {} });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(wipePop.session.data.get('pinUnlock'), undefined, '5th wrong PIN wipes session pinUnlock');
-    assert.equal(wipePop.session.data.get('pinFails'), undefined, '5th wrong PIN wipes pinFails');
-    assert.ok(textOf(wipePop.app).includes('Master password'), 'falls back to master password form');
-    assert.ok(textOf(wipePop.app).includes('Too many wrong PINs'), 'shows clear wipe message');
-    // Local PIN past 14-day passwordAt falls back directly to master password form
-    const expiredLocalPin = { ...fastSessionPin, persist: true };
-    const expPop = makePopup('', {
-      local: { accounts: [{ ...popupAccount('p1'), lastSync: Date.now(), protectedKey: 'enc' }], pinUnlock: expiredLocalPin, passwordAt: Date.now() - 15 * 864e5 },
+    await settle(() => textOf(wipePop.app).includes('wrong PINs'));
+    assert.equal(Object.keys(wipePop.session.data.get('pinWrapped')).length, 0, '5th wrong PIN drops the wrapped keys');
+    assert.ok(textOf(wipePop.app).includes('Master password') && !buttonsOf(wipePop.app, 'Unlock with PIN').length, 'only the master password is left');
+    // A window opened before the limit was reached elsewhere can't try again, even with the right PIN
+    const latePop = makePopup('', { local: { accounts: [pinAcct], 'p1:index4': pinEnc, pinUnlock: pinRecord(4) }, session: { pinWrapped } });
+    await latePop.api.start();
+    const lForm = findTag(latePop.app, 'FORM');
+    await latePop.local.set({ pinUnlock: pinRecord(5) });
+    inputs(lForm)[0].value = '4242';
+    await lForm.listeners.submit({ preventDefault() {} });
+    await settle(() => textOf(latePop.app).includes('Too many wrong PINs'));
+    assert.equal(latePop.session.data.get('p1:key'), undefined, 'no try past the limit');
+    // Removing a locked vault wipes its offline queue even when queued was never loaded (#16)
+    const rmPop = makePopup('', {
+      local: { accounts: [{ ...popupAccount('q1'), lastSync: Date.now(), protectedKey: 'enc' }], 'q1:queue': [{ id: 'op1', enc: '2.iv|ct|mac' }] },
     });
-    await expPop.api.start();
-    assert.ok(textOf(expPop.app).includes('Master password') && textOf(expPop.app).includes('every 14 days'), 'expired local PIN shows master password form');
+    await rmPop.api.start();
+    buttonsOf(rmPop.app, 'Vaults')[0].onclick();
+    const rmBtn = buttonsOf(rmPop.app, 'Remove')[0];
+    assert.ok(rmBtn, 'locked Vaults screen shows Remove button');
+    rmBtn.onclick();
+    await rmBtn.onclick();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(rmPop.local.data.get('q1:queue'), undefined, 'removing a locked vault wipes its offline queue');
   }
   // Settings: clearing off means no clear request
   up.api.settingsView();
@@ -2625,7 +2736,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8'), menuSource = await r
     const ctx = {
       HTMLInputElement: HTMLInput, HTMLSelectElement: class {}, HTMLTextAreaElement: class {}, Node: El, performance, scrollX: 0, scrollY: 0,
       getComputedStyle: () => ({ visibility: 'visible' }), location: { protocol: 'https:' }, navigator: {}, addEventListener() {},
-      document: { activeElement: null, querySelectorAll: () => inputs, addEventListener: (t, f) => (on[t] ||= []).push(f) },
+      document: { getElementsByTagName: () => [], activeElement: null, querySelectorAll: () => inputs, addEventListener: (t, f) => (on[t] ||= []).push(f) },
       chrome: { runtime: { sendMessage: async (m) => (sent.push(m), null), onMessage: { addListener() {} } } },
     };
     ctx.globalThis = ctx;
@@ -2641,7 +2752,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8'), menuSource = await r
     const ctx = {
       HTMLInputElement: HTMLInput, HTMLSelectElement: class {}, HTMLTextAreaElement: class {}, Node: El, performance, scrollX: 0, scrollY: 0,
       getComputedStyle: () => ({ visibility: 'visible' }), location: { protocol: 'https:' }, navigator: {}, addEventListener() {},
-      document: { activeElement: null, querySelectorAll: () => [input('user'), pw], addEventListener: (t, f) => (on[t] ||= []).push(f) },
+      document: { getElementsByTagName: () => [], activeElement: null, querySelectorAll: () => [input('user'), pw], addEventListener: (t, f) => (on[t] ||= []).push(f) },
       chrome: { runtime: { id: 'x', sendMessage: async (m) => (sent.push(m), null), onMessage: { addListener() {} } } },
     };
     ctx.globalThis = ctx;
@@ -2693,7 +2804,7 @@ const inpageSource = await readFile('./inpage.js', 'utf8'), menuSource = await r
   const closedHost = new El('CLOSED-INPUT', { name: 'pw' });
   const closedIn = new HTMLInput({ type: 'password' });
   const closedRoot = makeRoot(closedHost, [closedIn]);
-  doc = { activeElement: uHost, querySelectorAll: () => [uHost, pHost, btnHost], addEventListener: (t, f) => (on[t] ||= []).push(f), getElementById: () => null };
+  doc = { getElementsByTagName: () => [], activeElement: uHost, querySelectorAll: () => [uHost, pHost, btnHost], addEventListener: (t, f) => (on[t] ||= []).push(f), getElementById: () => null };
   uHost.shadowRoot.activeElement = uIn;
   const ctx = {
     HTMLElement: El, HTMLInputElement: HTMLInput, HTMLSelectElement: HTMLSelect, HTMLTextAreaElement: HTMLTextArea,
@@ -2796,16 +2907,18 @@ assert.match(inpageSource, /userActivation && !navigator\.userActivation\.isActi
   class El extends Node {
     constructor(tag = 'div') {
       super(); this.tagName = tag.toUpperCase(); this.dataset = {}; this.style = {}; this.children = [];
-      this.classList = { toggle() {} };
+      const cls = new Set();
+      this.classList = { toggle: (c, f) => (f === undefined ? (cls.has(c) ? cls.delete(c) : cls.add(c)) : f ? cls.add(c) : cls.delete(c)), contains: (c) => cls.has(c) };
     }
-    append(...xs) { this.children.push(...xs); }
-    appendChild(x) { this.children.push(x); return x; }
+    append(...xs) { for (const x of xs) this.appendChild(x); }
+    appendChild(x) { this.children.push(x); if (x instanceof El) x.parentElement = this; return x; }
+    closest(s) { for (let n = this; n; n = n.parentElement) if (`.${n.className}` === s) return n; return null; }
     setAttribute() {}
     addEventListener() {}
     remove() { this._removed = true; }
     get firstChild() { return this.children[0]; }
     getBoundingClientRect() { return { left: 10, top: 20, width: 200, height: 30, bottom: 50 }; }
-    attachShadow() { const r = new El('shadow'); r.elementFromPoint = () => null; return r; }
+    attachShadow() { const r = new El('shadow'); r.elementFromPoint = () => null; this._shadow = r; return r; }
   }
   class HTMLInput extends El { constructor() { super('input'); this.type = 'text'; this.value = ''; this.labels = []; this.autocomplete = ''; } }
   const field = new HTMLInput(), pw = Object.assign(new HTMLInput(), { type: 'password' });
@@ -2817,7 +2930,7 @@ assert.match(inpageSource, /userActivation && !navigator\.userActivation\.isActi
     IntersectionObserver: class { observe() {} disconnect() {} },
     IntersectionObserverEntry: { prototype: {} },
     getComputedStyle: () => ({ opacity: '1', visibility: 'visible', filter: 'none', clipPath: 'none', mixBlendMode: 'normal', transform: 'none' }),
-    location: { protocol: 'https:' }, innerHeight: 800,
+    location: { protocol: 'https:' }, innerHeight: 800, innerWidth: 1280,
     addEventListener: (t, f) => (winOn[t] ||= []).push(f),
     document: {
       documentElement: docEl, hasFocus: () => hasFocus,
@@ -2829,7 +2942,7 @@ assert.match(inpageSource, /userActivation && !navigator\.userActivation\.isActi
       ask: async (m) => (m.bwliteMenu ? menuReply : null),
       loginFields: () => ({ user: field, pw }),
       THEME: '', filling: () => false, deepActive: () => activeEl, deepClosest: () => null,
-      realTarget: (e) => e.target, hostHints: () => '',
+      realTarget: (e) => e.target, hostHints: () => '', onTop: (ui) => docEl.append(ui),
       fadeOut: (el) => { if (el) { fadeCount++; docEl.children = docEl.children.filter((c) => c !== el); } },
     },
   };
@@ -2969,21 +3082,24 @@ assert.match(inpageSource, /userActivation && !navigator\.userActivation\.isActi
   const el = () => ({ style: {}, textContent: '', append() {}, replaceChildren(...k) { this.kids = k; } });
   const bytes = (...b) => new Uint8Array(b).buffer;
   let asked;
-  const sandbox = vm.createContext({ btoa, atob, Uint8Array, String, JSON, Object, Error,
-    document: { createElement: el, documentElement: el(), body: el(), title: '' },
+  const sandbox = vm.createContext({ location: { origin: 'https://vault.example.com' }, btoa, atob, Uint8Array, String, JSON, Object, Error,
+    document: { getElementsByTagName: () => [], createElement: el, documentElement: el(), body: el(), title: '' },
     navigator: { credentials: { get: async (o) => ((asked = o), { id: 'a-b_c', rawId: bytes(1, 2, 251), type: 'public-key',
       getClientExtensionResults: () => ({ appid: false }),
       response: { authenticatorData: bytes(9), clientDataJSON: bytes(123, 125), signature: bytes(48, 0), userHandle: null } }) } } });
   const prompt = vm.runInContext(`(${securityKeyPrompt.toString()})`, sandbox); // proves it needs nothing from its module
-  const res = await prompt({ challenge: 'AQID', rpId: 'vault.example.com', allowCredentials: [{ type: 'public-key', id: '-_8' }], userVerification: 'discouraged' }, 'vault.example.com');
+  const res = await prompt({ challenge: 'AQID', rpId: 'vault.example.com', allowCredentials: [{ type: 'public-key', id: '-_8' }], userVerification: 'discouraged' }, 'vault.example.com', 'https://vault.example.com');
   assert.deepEqual(Array.from(asked.publicKey.challenge), [1, 2, 3]);
   assert.deepEqual(Array.from(asked.publicKey.allowCredentials[0].id), [251, 255], 'base64url ids decoded');
   assert.equal(asked.publicKey.rpId, 'vault.example.com');
   assert.deepEqual(JSON.parse(res.ok), { id: 'a-b_c', rawId: 'AQL7', type: 'public-key', extensions: { appid: false },
     response: { authenticatorData: 'CQ', clientDataJson: 'e30', signature: 'MAA', userHandle: null } }, 'the shape Vaultwarden reads');
+  asked = null;
+  assert.match((await prompt({ challenge: 'AQID' }, 'h', 'https://other.example.com')).error, /went elsewhere/);
+  assert.equal(asked, null, 'a window that moved to another site is never asked for a key');
   sandbox.navigator.credentials.get = async () => { throw Object.assign(new Error('x'), { name: 'NotAllowedError' }); };
-  assert.match((await prompt({ challenge: 'AQID' }, 'h')).error, /cancelled or timed out/);
-  assert.match((await prompt({}, 'h')).error, /no security key challenge/);
+  assert.match((await prompt({ challenge: 'AQID' }, 'h', 'https://vault.example.com')).error, /cancelled or timed out/);
+  assert.match((await prompt({}, 'h', 'https://vault.example.com')).error, /no security key challenge/);
   console.log('two-step login (bw.js, security key prompt) ok');
 }
 
@@ -3072,8 +3188,11 @@ assert.match(inpageSource, /userActivation && !navigator\.userActivation\.isActi
   console.log('precomputed domains ok');
 }
 
-{ // The plain-host fast path in domainOf gives exactly what URL gives (the old way), on tricky and random input
-  const slowHost = (u) => { try { return new URL(/^[a-z][\w+.-]*:\/\//i.test(u) ? u : `https://${u}`).hostname; } catch { return null; } };
+{ // The plain-host fast path in domainOf gives exactly what webURL gives, on tricky and random input
+  const slowHost = (u) => {
+    if (!u || (/^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(u) && !/^https?:\/\//i.test(u))) return null;
+    try { const p = new URL(/^[a-z][\w+.-]*:\/\//i.test(u) ? u : `https://${u}`); return p.protocol === 'http:' || p.protocol === 'https:' ? p.hostname : null; } catch { return null; }
+  };
   const slowNorm = (h) => { let v = String(h || '').trim(); try { if (v && !v.includes('/') && !v.startsWith('[')) v = new URL(`https://${v}`).hostname; } catch {} return v.toLowerCase().replace(/\.$/, ''); };
   const expected = (u) => { const h = slowHost(u); return h === null ? null : bw.baseDomain(slowNorm(h)); };
   const tricky = ['https://Example.COM/x', 'example.com', 'http://1.2.3.4/', 'http://0x7f.1/', 'https://1.2.3/', 'https://a.b.123/', 'https://xn--bcher-kva.de/',
@@ -3318,6 +3437,33 @@ console.log('live notifications + background sync ok');
   for (const x of [note, card, ident]) await bw.deleteCipher(s, x.id);
 }
 console.log('secure notes, cards, identities round trip ok');
+
+{ // Ward: archive and unarchive. Per user, so the revision date doesn't move; an edit must send archivedDate back.
+  const made = await bw.saveCipher(s, r.userKey, null, { type: 1, name: 'Old site', username: 'ann', password: 'pw-1', totp: '', notes: '', uris: ['https://old.example'] });
+  const sync = () => bw.api(s, '/sync');
+  const before = await bw.decryptVault(await sync(), r.userKey);
+  const find = (list) => list.find((i) => i.id === made.id);
+  assert.equal(find(before).archivedDate, undefined, 'new items are active');
+  const archived = await bw.archiveCipher(s, made.id);
+  assert.ok(archived.archivedDate, 'archive answers with the archived cipher');
+  assert.equal(archived.revisionDate, find(before).rev, 'archiving does not move the revision date');
+  // the same revision must not keep the earlier, active entry (stripped, as the cached lists are)
+  const stripped = new Map(before.map(({ raw, key, ...i }) => [i.id, i]));
+  let list = await bw.decryptVault(await sync(), r.userKey, stripped);
+  assert.equal(find(list).archivedDate, archived.archivedDate, 'a cached entry picks up archiving done elsewhere');
+  // edit an archived item: it stays archived
+  const item = find(await bw.decryptVault(await sync(), r.userKey));
+  await bw.saveCipher(s, r.userKey, item, { ...item, password: 'pw-2' });
+  list = await bw.decryptVault(await sync(), r.userKey);
+  assert.equal(find(list).password, 'pw-2');
+  assert.ok(find(list).archivedDate, 'an edit keeps the item archived');
+  const restored = await bw.unarchiveCipher(s, made.id);
+  assert.ok(!restored.archivedDate);
+  list = await bw.decryptVault(await sync(), r.userKey, new Map(list.map(({ raw, key, ...i }) => [i.id, i])));
+  assert.equal(find(list).archivedDate, undefined, 'unarchived');
+  await bw.deleteCipher(s, made.id);
+}
+console.log('archive, unarchive, edit keeps archivedDate ok');
 
 // Argon2id account
 const email2 = `argon-${run}@example.com`;

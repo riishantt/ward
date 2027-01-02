@@ -2,7 +2,7 @@
 
 Ward must look and behave like one product everywhere it shows up. This file is the reference for every UI change.
 If a change needs something this file doesn't cover, add it here in the same change, rather than inventing a
-one-off. The chosen direction is mockup option E (`ward-ui-mockups.html`); `ward-0.4.0-*.png` show it shipped.
+one-off.
 
 ## Surfaces
 
@@ -12,6 +12,8 @@ one-off. The chosen direction is mockup option E (`ward-ui-mockups.html`); `ward
 | Extension windows background.js opens for a page: passkey sign-in and save, login/card save offers, Touch ID; an item's details or full Ward in a mini window | `popup.js` (`#pk=`, `#save=`, `#touch=`, `#item=`, `#popout=`, `#qr=`), `body.window` (except `#popout=`) | `popup.css` |
 | In-page UI: menu under fields, save bar (a login, a card, an address, a two-step setup code) | `menu.js` (the menu), `savebar.js` (the bar), closed shadow roots | `THEME` in `inpage.js` (menu.js uses it), a copy of the popup's tokens |
 | The passkey pill: a site asks for a passkey Ward holds | `pill.js`, injected into the page's top frame only then, closed shadow root | its own copy of `THEME`, `PALETTE` and the icons it uses |
+
+| The iPhone app | `apple/App/Views/` (SwiftUI), `apple/UI/Gate.swift` (locked screen) | `apple/App/Views/WardTheme.swift`, the same token colours |
 
 All of them use the same tokens, type, avatars, rows and buttons. There is no third look.
 
@@ -84,7 +86,7 @@ copies drift ("design tokens in step").
   keep their own width and content height (`fitWindow()`). Check a change in the popup (680 x 580), at 380px and at
   500x560.
 - Split vault view (`vaultView()`, `.split`): the bar across the top (brand, the search field, then the icon buttons:
-  New item, Generator, Sync, Lock, Settings, and Open in a new window when in the toolbar popup); under it the list on the left (`.side`, 300px: chips, groups, rows,
+  Send, New item, Generator, Sync, Lock, Settings, and Open in a new window when in the toolbar popup); under it the list on the left (`.side`, 300px: chips, groups, rows,
   the status line and the vaults footer) and the selected item's details on the right (`.pane`), each scrolling on its
   own. Frame and sheet, Ward's signature: the bar and the list sit on `--frame`; the pane is a `--bg` sheet set into
   it (14px top-left corner, no rules between them). The selected row takes the sheet's colour, runs to the list's right
@@ -115,6 +117,20 @@ copies drift ("design tokens in step").
   not the current password), copies the value to the clipboard (cleared like any copied password), counts it as typed (so
   submitting the form gets the save offer) and the panel stays open. Forms that need a value (the edit form) still open the whole
   generator view with Use and Cancel (`generatorView({ use, back })`), as does the one-column list.
+- Archive (0.29.0): archiving is light and reversible, so it is a quiet `.link`, never `.danger` and never a
+  confirmation. **Archive** (or **Unarchive** on an archived item) sits pushed right under the details, apart from Move to
+  trash. **More > Archived** (the iPhone app: its Archived chip) is the only place archived items show; they have no Fill. The
+  popup's chips say "IDs" so they fit the 300px column.
+- More (0.30.0): the last chip opens `.list.nav`, rows of `button.item.nav` (a muted `.av.plain` icon, the name, a
+  `.count`) under `h2` sections. Picking a folder, collection, Favorites or Archived narrows the list; `.scope` under the
+  chips names it with a × to show everything. This replaces the Archived chip in the popup.
+- Item actions: one row of `.link`s under the details (`.inline.wrap.under`): Favorite, Move…, Clone, Attach…, then
+  Archive pushed right. Files sit above them under an `h2`.
+- Selecting several (`vault-tools.js` `bulkView`): `label.item.pick` rows with a checkbox, "Select all" and the count
+  above, one action row under the list with the destructive action as `.danger`. Anything that can't be undone gets its
+  own view that names what goes and says so; a re-prompt item asks for the master password there.
+- Waiting offline changes: the `.update` banner (`#pending`) with a `.link` "Review"; each change is a `.card` with its
+  choices.
 - Forms: `label` wraps its input (`field()`); checkboxes are `label.check`. A field with several controls (a login's URLs)
   is a `div.field` (same look as a label): its caption in a `span`, one `.inline` row per entry (input, then a `select`
   with an `ariaLabel`, then a `.quiet` remove icon), then a `.link` add button ("Add URL").
@@ -186,6 +202,18 @@ copies drift ("design tokens in step").
   after it appeared or changed). × or Esc hands the request to the browser's own prompt. A page that moves or
   restyles the pill gets the passkey window instead, and so does anything the pill can't do (a locked vault, saving a
   passkey, a page Ward can't script): the window stays the fallback.
+- The iPhone AutoFill list (`apple/UI/Picker.swift`): the site as the title, Cancel, a "Search Ward" field (`--panel`, `--line`,
+  10px radius), then the rows. Matches lead with their username under the name. Under the section caption "Other logins"
+  every other login follows, its detail line starting with its saved site ("substack.com · ann@example.org"), so picking it is an
+  informed choice. With no match a muted line over the list says so and the field has the keyboard. A search without
+  results says what was searched. Its text follows the phone's text size.
+- The iPhone app (`apple/App/Views/`) uses system navigation, sheets, menus and switches with `WardTheme`'s colours,
+  so it behaves like an iPhone app and looks like Ward. Sign-in, the list with its filter chips, item detail and edit,
+  generator, Send, Settings with its Folders, Import and export, and Waiting changes screens all live there. The chips
+  are a row of their own above the list. On a Duo the actions sit in a side rail and the list has no title bar: the
+  vault switcher and search share its top row. With an item open in the one-column
+  layout the rail goes away so the system Back button stays reachable. The locked screen offers the PIN first when one
+  is set, with "Use master password" under it, and an account menu. Reduce Motion turns off the unlock and shake motion.
 - Settings lists of sites (Never offered, Blocked sites): one `.row` per host with a `.quiet` "remove", "None." when
   empty; a `.link` under the list acts on the page the popup was opened on ("Block github.com"). A list that grants
   trust (Sign-in cards) is never offered for the current page: it adds through an `.inline` row under the list (input,
@@ -202,13 +230,18 @@ copies drift ("design tokens in step").
 
 ## Motion
 
-Ward glides rather than snaps, and never waits on motion (0.23.0; `docs/design/motion-0.23.0.png` shows before and after).
+Ward glides rather than snaps, and never waits on motion (0.23.0, expanded in 0.28.0; `docs/design/motion-0.23.0.png` shows the initial pass).
 
-- Only `opacity` and `transform` move, so nothing relayouts or shifts. Durations 100-160 ms; easing
+- Only `opacity` and `transform` move, so nothing relayouts or shifts. Durations 100-180 ms; easing
   `cubic-bezier(.2, 0, 0, 1)` for entering, linear for fading out.
-- Enter: the in-page menu, save bar and pill (`.box`, `ward-in` in the shared `THEME`) fade in and lift 4 px over 140 ms;
+- Enter and navigation: the in-page menu, save bar and pill (`.box`, `ward-in` in the shared `THEME`) fade in and lift 4 px over 140 ms;
   a new popup view (not the first paint, not a redraw of the same view) fades in and rises 4 px over 140 ms (`render()`).
+  In narrow/single-column views (phone and narrow browser windows), opening an item slides in from the right and Back slides back out over 180 ms.
+  In split view (toolbar popup and open Duo), switching items crossfades the detail pane over 140 ms with no blank flash.
   The generator panel slides in over 160 ms.
+- Filter chips (`nav.kinds`): every chip is a matching pill; switching filters glides the active `.pill` indicator over 180 ms using GPU-composited `transform`.
+- Controls: copy morphs the icon into a checkmark (`ward-check-in`, 160 ms) and returns cleanly after ~1.1-1.2 s; revealing a masked password or code fades opacity over 140 ms; Sync spins its icon while running (`ward-spin`); pressing a row or button shrinks slightly (`scale(.98)` / `scale(.97)`, 120 ms).
+- Hard limits: locking is always instant (never animated, so secrets never linger); typing in search never animates; no list cascades, blur effects, or spring bounce.
 - Leave: the in-page menu, save bar and pill fade out over 100 ms and take no clicks meanwhile (`fadeOut` in inpage.js).
 - States: background, border, colour, filter and shadow changes ease over 100 ms. Hover is one step up (`--panel` on
   rows, `--raised` on quiet buttons); press is one step further (`--line` on quiet buttons, `--raised` on rows,

@@ -19,7 +19,7 @@ const LOCK = join(root, 'scripts/guard-lock.json');
 const update = process.argv.includes('--update');
 
 // Files the extension ships (keep in step with pack.sh).
-const SHIPPED = ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'theme.js', 'bw.js', 'background.js', 'bridge.js',
+const SHIPPED = ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'send.js', 'attachments.js', 'import-export.js', 'offline-queue.js', 'vault-health.js', 'vault-tools.js', 'ssh-key.js', 'theme.js', 'bw.js', 'background.js', 'bridge.js',
   'page.js', 'inpage.js', 'menu.js', 'autofill.js', 'coord.js', 'touch.js', 'pin.js', 'sync.js', 'gen.js', 'twostep.js', 'formfill.js', 'pill.js', 'qr.js', 'otp.js', 'qrspot.js', 'signin.js', 'savebar.js', 'offscreen.html', 'offscreen.js', 'icons', 'vendor', 'LICENSE'];
 const NOT_SHIPPED = new Set(['vendor/psl.sh', 'vendor/public_suffix_list.dat', 'vendor/wordlist.sh', 'vendor/eff_large_wordlist.txt']);
 // Scripts injected into web pages: they run on every site, so they get the tightest budget. inpage.js and menu.js are
@@ -104,7 +104,16 @@ const PAGE_SCRIPTS = ['page.js', 'bridge.js', 'inpage.js', 'menu.js'];
 // and the hint where the page places the cursor (inpage.js, menu.js; ~3.4 KB). It runs on focus and scroll, not page load.
 // first-party 421,000 -> 423,500 (2026-12-24): right-click > Fill username here / Fill password here (0.25.3; autofill.js and
 // background.js, ~2.2 KB); pageScriptsBytes is unchanged.
-const BUDGET = { pageScriptsBytes: 39_500, firstPartyJsBytes: 423_500 };
+// 423,500 -> 437,500: encrypted Send (0.26.0), loaded only from the popup on demand. No page scripts.
+// 437,500 -> 442,000 (2026-12-30): Send-only SignalR skip in sync.js (~2.6 KB) and subtle motion in popup.js
+// (~2.3 KB: gliding filter pills, split detail crossfade, single-column slide, password reveal fade, sync spin; 0.28.0).
+// pageScriptsBytes is unchanged.
+// 442,000 -> 443,000 (2026-12-30): Archive (0.29.0): archive/unarchive calls in bw.js, the Archived chip and the details'
+// Archive link in popup.js, and archived items kept out of the service worker's matching (~850 bytes over; no page scripts).
+// 443,000 -> 545,000 (2026-12-30): the parity wave (0.30.0): attachments, import/export, vault health and the offline
+// edit queue (~31 KB), Send editing (~6.5 KB), and Trash, folders, favorites, collections, SSH keys, clone and bulk
+// actions (~55 KB). The new screens are modules the popup imports only when one is opened; no page scripts.
+const BUDGET = { pageScriptsBytes: 39_500, firstPartyJsBytes: 545_000 };
 
 const read = (f) => readFileSync(join(root, f), 'utf8');
 const sha256 = (f) => createHash('sha256').update(readFileSync(join(root, f))).digest('hex');

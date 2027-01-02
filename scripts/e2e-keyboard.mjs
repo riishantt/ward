@@ -47,9 +47,9 @@ assert.equal(await pg.eval(`!!document.querySelector('[data-ward-menu]')`), fals
 await pg.eval(`document.activeElement?.blur(), seen.length = 0, 0`); await pg.clickSel('[name=username]'); await pg.waitFor(`!!document.querySelector('[data-ward-menu]')`, 5000);
 await press('Enter', 13, '\r'); await sleep(200);
 assert.deepEqual(await pg.eval(`[${u}.value, seen]`), ['ann.lee', ['Enter', 'submit']], 'an Enter right as the menu appears submits the page');
-// covered menu: Enter closes it, fills nothing
+// covered menu: Enter closes it, fills nothing (Ward local patch: the menu is in the top layer, so the cover is too)
 await sleep(600);
-await pg.eval(`(() => { const d = document.createElement('div'); d.id = 'cover'; d.style.cssText = 'position:fixed;inset:0;z-index:2147483647'; document.documentElement.append(d); seen.length = 0; ${u}.value = ''; })(), 0`); await sleep(300);
+await pg.eval(`(() => { const d = document.createElement('div'); d.id = 'cover'; d.style.cssText = 'position:fixed;inset:0;z-index:2147483647'; d.popover = 'manual'; document.documentElement.append(d); d.style.width = '100vw'; d.style.height = '100vh'; d.showPopover(); seen.length = 0; ${u}.value = ''; })(), 0`); await sleep(300);
 await press('Enter', 13, '\r'); await sleep(200);
 await sleep(150); // a closed menu or pill fades out over 100 ms (0.23.0)
 assert.deepEqual(await pg.eval(`[${u}.value, !!document.querySelector('[data-ward-menu]')]`), ['', false], 'covered: closes, fills nothing');

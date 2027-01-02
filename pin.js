@@ -33,5 +33,16 @@ export async function unwrap(code, a, wrapped) {
   return key;
 }
 
+// Counts a try before the PIN is checked, under the state lock: closing Ward half way, or trying in several windows at
+// once, can't get past TRIES (upstream's fix in 0.30). Returns the saved record, or null when no try is left.
+export const reserveTry = (local, withLock) => withLock(async () => {
+  const { pinUnlock: rec } = await local.get('pinUnlock');
+  const fails = (rec?.fails || 0) + 1;
+  if (!rec || fails > TRIES) return null;
+  const next = { ...rec, fails };
+  await local.set({ pinUnlock: next });
+  return next;
+});
+
 export const seal = (code, userKey) => bw.encrypt(code, userKey);
 export const open = async (enc, userKey) => new TextDecoder().decode(await bw.decrypt(enc, userKey));

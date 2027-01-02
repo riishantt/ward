@@ -73,15 +73,38 @@ jobs:
         run: curl -sSfL https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt | cmp - vendor/eff_large_wordlist.txt
       - name: No secrets committed
         run: |
-          ! git grep -nI -E '(BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})' -- . ':!scripts/guard.mjs'
+          ! git grep -nI -E '(gh[pousr]_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})' -- . ':!scripts/guard.mjs'
+          node -e '
+            const { execFileSync } = require("child_process");
+            const fs = require("fs");
+            const re = /BEGIN [A-Z ]*PRIVATE KEY-----(?:\r?\n|\\n)(?:[ \t]*[A-Za-z0-9-]+:[^\r\n]*(?:\r?\n|\\n))*(?:\r?\n|\\n)?[ \t]*[A-Za-z0-9+/=]{40,}/;
+            let files = [];
+            try {
+              files = execFileSync("git", ["grep", "-lzI", "-E", "BEGIN [A-Z ]*PRIVATE KEY", "--", ".", ":!scripts/guard.mjs"], { encoding: "utf8" }).split("\0").filter(Boolean);
+            } catch (e) { if (e.status !== 1) throw e; }
+            const hits = files.filter((f) => re.test(fs.readFileSync(f, "utf8")));
+            if (hits.length) { console.error("Committed private key detected in:", hits.join(", ")); process.exit(1); }
+          '
       - name: Wait for Vaultwarden
         run: timeout 60 sh -c 'until curl -sf localhost:8099/alive; do sleep 1; done'
       - name: Offline and integration tests
         env:
           MAILPIT: http://localhost:8025
-        run: node test.mjs --integration
+        run: |
+          node scripts/test-standalone-modules.mjs
+          node test.mjs --integration
       - name: Build
         run: ./pack.sh
+      - name: Safari web extension UI checks
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+          for c in /usr/local/share/chromium/chrome-linux/chrome "$(command -v chromium)" "$(command -v chromium-browser)"; do
+            if [ -x "$c" ]; then export CHROMIUM="$c"; break; fi
+          done
+          "${CHROMIUM:?Missing Chromium on runner}" --version
+          node apple/shared.mjs
+          node apple/Tests/safari.mjs
+          node apple/Tests/picker.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
